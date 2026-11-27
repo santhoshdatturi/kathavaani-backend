@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import hmac
 import json
 import logging
@@ -13,6 +11,7 @@ from clerk_backend_api.security.types import TokenVerificationError
 from svix.webhooks import Webhook, WebhookVerificationError
 
 from src.core.config import settings
+from src.core.errors import AuthenticationServiceUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -23,18 +22,6 @@ def get_clerk_client() -> Clerk | None:
     if settings.CLERK_SECRET_KEY:
         return Clerk(bearer_auth=settings.CLERK_SECRET_KEY)
     return None
-
-
-def _decode_unverified_jwt_payload(token: str) -> dict[str, Any]:
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise ValueError("Invalid JWT structure.")
-    payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
-    decoded = base64.urlsafe_b64decode(payload_b64.encode("utf-8"))
-    data = json.loads(decoded.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("Invalid JWT payload.")
-    return data
 
 
 async def verify_clerk_token(token: str) -> dict[str, Any]:
@@ -66,17 +53,15 @@ async def verify_clerk_token(token: str) -> dict[str, Any]:
             raise ValueError(f"Invalid authentication token: {exc}") from exc
 
     if settings.ENV in ("development", "test"):
-        try:
-            return _decode_unverified_jwt_payload(token)
-        except Exception:
-            dev_uid = f"dev-user-{hashlib.sha256(token.encode()).hexdigest()[:12]}"
-            return {
-                "sub": dev_uid,
-                "email": f"{dev_uid}@example.com",
-                "name": "Dev User",
-            }
+        logger.warning(
+            "Clerk authentication service used, but CLERK_SECRET_KEY and CLERK_JWT_KEY are not set."
+        )
+        raise AuthenticationServiceUnavailable()
 
-    raise ValueError("Clerk authentication is not configured.")
+    logger.error(
+        "Clerk authentication service used, but CLERK_SECRET_KEY and CLERK_JWT_KEY are not set."
+    )
+    raise AuthenticationServiceUnavailable()
 
 
 async def fetch_clerk_user_profile(clerk_user_id: str) -> dict[str, str | None]:
@@ -85,7 +70,13 @@ async def fetch_clerk_user_profile(clerk_user_id: str) -> dict[str, str | None]:
     Backend API on first login when session JWT claims omit profile fields.
     """
     clerk = get_clerk_client()
-    if clerk is None or clerk_user_id.startswith("dev-user-"):
+    if clerk is None:
+        if not clerk_user_id.startswith("dev-user-"):
+            logger.warning(
+                "Clerk user profile lookup skipped: CLERK_SECRET_KEY is not set."
+            )
+        return {}
+    if clerk_user_id.startswith("dev-user-"):
         return {}
 
     try:
@@ -125,7 +116,10 @@ def verify_clerk_webhook(payload: bytes, headers: Mapping[str, str]) -> dict[str
     """
     secret = settings.CLERK_WEBHOOK_SIGNING_SECRET
     if not secret:
-        raise RuntimeError("Clerk webhook signing secret is not configured.")
+        logger.error(
+            "Clerk webhook service used, but CLERK_WEBHOOK_SIGNING_SECRET is not set."
+        )
+        raise RuntimeError("CLERK_WEBHOOK_SIGNING_SECRET is not set.")
 
     svix_headers = {
         k.lower(): v
@@ -147,7 +141,10 @@ def verify_cleanup_webhook(authorization: str | None) -> None:
     """Verifies a Bearer-authenticated scheduled cleanup webhook request."""
     secret = settings.CLEANUP_WEBHOOK_SECRET
     if not secret:
-        raise RuntimeError("Cleanup webhook secret is not configured.")
+        logger.error(
+            "Cleanup webhook service used, but CLEANUP_WEBHOOK_SECRET is not set."
+        )
+        raise RuntimeError("CLEANUP_WEBHOOK_SECRET is not set.")
 
     if authorization is None or not authorization.startswith("Bearer "):
         raise ValueError("Missing or invalid cleanup webhook authorization.")

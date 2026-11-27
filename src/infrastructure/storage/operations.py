@@ -51,6 +51,26 @@ def _build_key(scope: StorageScope, object_key: str) -> str:
     return f"{scope.value}/{object_key}"
 
 
+def _ensure_s3_configured() -> None:
+    missing: list[str] = []
+    if settings.AWS_S3_ENDPOINT_URL is None or settings.AWS_S3_ENDPOINT_URL == "":
+        if settings.AWS_ACCESS_KEY_ID is None or settings.AWS_ACCESS_KEY_ID == "":
+            missing.append("AWS_ACCESS_KEY_ID")
+        if (
+            settings.AWS_SECRET_ACCESS_KEY is None
+            or settings.AWS_SECRET_ACCESS_KEY == ""
+        ):
+            missing.append("AWS_SECRET_ACCESS_KEY")
+    if not settings.AWS_S3_BUCKET_NAME:
+        missing.append("AWS_S3_BUCKET_NAME")
+    if missing:
+        logger.warning(
+            "S3 storage service used, but required setting(s) not set: %s",
+            ", ".join(missing),
+        )
+        raise StorageAuthError("Storage credentials are not configured.")
+
+
 def _map_s3_error(error: Exception, *, operation: str):
     if isinstance(error, ClientError):
         code = error.response.get("Error", {}).get("Code", "")
@@ -114,6 +134,7 @@ async def generate_upload_url(
     expires_in_seconds: int = 3600,
 ) -> str:
     """Generates an S3 pre-signed PUT URL for uploading an object."""
+    _ensure_s3_configured()
     try:
         key = _build_key(scope, object_key)
         params: dict[str, str] = {
@@ -143,6 +164,7 @@ async def generate_download_url(
     expires_in_seconds: int = 3600,
 ) -> str:
     """Generates an S3 pre-signed GET URL for downloading an object."""
+    _ensure_s3_configured()
     try:
         key = _build_key(scope, object_key)
         params: dict[str, str] = {
@@ -200,6 +222,7 @@ async def download(object_key: str, scope: StorageScope) -> bytes | None:
 
 async def delete(scope: StorageScope, object_key: str) -> None:
     """Delete an object from S3."""
+    _ensure_s3_configured()
     try:
         key = _build_key(scope, object_key)
         async with get_s3_client() as s3:

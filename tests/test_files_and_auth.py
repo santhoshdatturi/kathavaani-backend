@@ -5,6 +5,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.config import settings
 from src.models.file import StoredFile
 
 
@@ -89,3 +90,40 @@ async def test_upload_url_list_download_and_delete(
     del_resp = await client.delete(f"/v1/files/{file_id}", headers=auth_headers)
     assert del_resp.status_code == 204
     mock_s3["delete"].assert_awaited_once()
+
+
+async def test_unconfigured_clerk_returns_503_and_logs(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "CLERK_SECRET_KEY", "")
+    monkeypatch.setattr(settings, "CLERK_JWT_KEY", "")
+
+    response = await client.get(
+        "/v1/files",
+        headers={"Authorization": "Bearer real-looking-jwt-without-config"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "authentication_service_unavailable"
+    assert "CLERK_SECRET_KEY" in caplog.text
+
+
+async def test_unconfigured_s3_returns_503_and_logs(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "AWS_ACCESS_KEY_ID", None)
+    monkeypatch.setattr(settings, "AWS_SECRET_ACCESS_KEY", None)
+    monkeypatch.setattr(settings, "AWS_S3_ENDPOINT_URL", None)
+
+    response = await client.post(
+        "/v1/files/upload-url",
+        headers=auth_headers,
+        json={"filename": "sample.wav", "mime_type": "audio/wav"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_unavailable"
+    assert "AWS_ACCESS_KEY_ID" in caplog.text
