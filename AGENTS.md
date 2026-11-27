@@ -24,6 +24,7 @@ Mandatory rules for all AI agents working in this repository.
 - **Transaction Integrity:** Group related database mutations into transactions. Ensure rollback on failure. Services must use `db.flush()` / `db.refresh(...)` rather than independent `db.commit()` calls when participating in request-scoped transactions managed by `get_db_session`.
 - **Relationship Loading:** Prevent N+1 query problems using appropriate SQLAlchemy loading strategies such as `selectinload` or `joinedload`. Avoid unnecessary eager loading.
 - **Database Constraints:** Prefer database-enforced foreign keys, uniqueness, and integrity constraints over application-only checks. Translate expected database constraint violations into appropriate domain errors.
+- **Deletion & Resource Cleanup:** When deleting a parent or dependent record without cascading deletes (or when external resources like S3 objects are attached), explicitly clean up or delete child records and external artifacts in `src/services/`—or clear/nullify the foreign key when domain logic requires retaining the dependent record.
 
 ## 4. Conventions, Architecture & Clarity
 

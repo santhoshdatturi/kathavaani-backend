@@ -1,4 +1,8 @@
+import os
 from collections.abc import AsyncGenerator
+from unittest.mock import AsyncMock
+
+os.environ.setdefault("ENV", "test")
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -9,6 +13,7 @@ from sqlmodel.pool import StaticPool
 
 import src.models  # noqa: F401
 from src.infrastructure.database import get_db_session
+from src.infrastructure.storage import operations as storage_ops
 from src.main import app as fastapi_app
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -76,3 +81,33 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
         yield c
 
     fastapi_app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def mock_s3(monkeypatch: pytest.MonkeyPatch) -> dict[str, AsyncMock]:
+    upload_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-put")
+    download_url_mock = AsyncMock(return_value="https://s3.example.com/presigned-get")
+    delete_mock = AsyncMock(return_value=None)
+    delete_many_mock = AsyncMock(return_value=[])
+
+    monkeypatch.setattr(storage_ops, "generate_upload_url", upload_url_mock)
+    monkeypatch.setattr(storage_ops, "generate_download_url", download_url_mock)
+    monkeypatch.setattr(storage_ops, "delete", delete_mock)
+    monkeypatch.setattr(storage_ops, "delete_many", delete_many_mock)
+
+    return {
+        "generate_upload_url": upload_url_mock,
+        "generate_download_url": download_url_mock,
+        "delete": delete_mock,
+        "delete_many": delete_many_mock,
+    }
+
+
+@pytest.fixture
+def auth_headers() -> dict[str, str]:
+    return {"Authorization": "Bearer mock-token-clerk_user_1"}
+
+
+@pytest.fixture
+def other_auth_headers() -> dict[str, str]:
+    return {"Authorization": "Bearer mock-token-clerk_user_2"}

@@ -1,0 +1,60 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.errors import DependencyUnavailable, ErrorCode, ValidationFailed
+from src.core.security import verify_cleanup_webhook, verify_clerk_webhook
+from src.infrastructure.database import get_db_session
+from src.services import auth_service, storage_service
+
+router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+
+
+@router.post("/clerk")
+async def clerk_webhook(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, str]:
+    """Receives and verifies Svix-signed Clerk user lifecycle webhooks."""
+    payload = await request.body()
+    try:
+        event = verify_clerk_webhook(payload, request.headers)
+    except RuntimeError as exc:
+        raise DependencyUnavailable(
+            "Webhook service is temporarily unavailable.",
+            context={"reason": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise ValidationFailed(
+            "Invalid webhook request.",
+            code=ErrorCode.INVALID_REQUEST,
+            context={"reason": str(exc)},
+        ) from exc
+
+    event_type = await auth_service.handle_clerk_webhook(db, event)
+    return {"status": "ok", "event_type": event_type}
+
+
+@router.post("/files/cleanup")
+async def cleanup_stale_files_webhook(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, int | str]:
+    """Deletes unconfirmed inactive upload drafts older than the configured TTL (default 1h)."""
+    try:
+        verify_cleanup_webhook(authorization)
+    except RuntimeError as exc:
+        raise DependencyUnavailable(
+            "Webhook service is temporarily unavailable.",
+            context={"reason": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise ValidationFailed(
+            "Invalid webhook request.",
+            code=ErrorCode.INVALID_REQUEST,
+            context={"reason": str(exc)},
+        ) from exc
+
+    summary = await storage_service.cleanup_stale_inactive_files(db)
+    return {"status": "ok", **summary}

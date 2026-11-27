@@ -11,6 +11,7 @@ Mandatory conventions for database models, schemas, queries, sessions, and migra
 - **Routes vs. Services:** Straightforward single-table reads, listings, and leaf deletions live directly in API routes (`src/api/rest/`). Complex joins, multi-entity mutations, and constraint-to-domain error handling live in dedicated functions in `src/services/`.
 - **AsyncSession Only:** All database access uses `sqlalchemy.ext.asyncio.AsyncSession` via `src.infrastructure.database.get_db_session`. Never mix synchronous `Session` calls.
 - **Flush Discipline:** Routes and services call `db.flush()` and `db.refresh(...)` rather than `db.commit()` during request-scoped transactions; `get_db_session` commits on request success and rolls back on exception.
+- **Deletion & Cleanup:** When deleting a parent/dependent entity without `ON DELETE CASCADE` (or with external resources like S3 objects), explicitly delete child records and external artifacts in `src/services/`, or nullify/detach foreign keys when domain logic requires retaining the dependent row.
 
 ## 3. Migrations
 - **Important**: Never run any of these commands without permission.

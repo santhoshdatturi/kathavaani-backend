@@ -12,9 +12,14 @@ class ErrorCode(StrEnum):
     CONFLICT = "conflict"
     NOT_FOUND = "not_found"
     USER_NOT_FOUND = "user_not_found"
+    FILE_NOT_FOUND = "file_not_found"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    STORAGE_OPERATION_FAILED = "storage_operation_failed"
     INTERNAL_OPERATION_FAILED = "internal_operation_failed"
+    FILENAME_REQUIRED = "filename_required"
+    INVALID_FILE_STATE = "invalid_file_state"
 
 
 class AppError(Exception):
@@ -139,3 +144,12 @@ class InternalOperationFailed(AppError):
         context: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, context=context)
+
+
+class FileNotFound(NotFoundError):
+    def __init__(self, file_id: str) -> None:
+        super().__init__(
+            "File not found.",
+            code=ErrorCode.FILE_NOT_FOUND,
+            context={"file_id": file_id},
+        )

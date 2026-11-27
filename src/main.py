@@ -8,11 +8,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.api.error_handlers import register_error_handlers
 from src.api.router import api_router
 from src.core.config import settings
+from src.infrastructure.providers.s3 import close_s3_client, init_s3_client
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
-    yield
+    await init_s3_client()
+    try:
+        yield
+    finally:
+        await close_s3_client()
 
 
 def create_app() -> FastAPI:
