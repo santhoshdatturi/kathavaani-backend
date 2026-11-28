@@ -5,6 +5,7 @@ from src.api.rest.customers import router as customers_router
 from src.api.rest.files import router as files_router
 from src.api.rest.me import router as me_router
 from src.api.rest.transactions import router as transactions_router
+from src.api.rest.voice import router as voice_router
 from src.api.rest.webhooks import router as webhooks_router
 from src.core.config import settings
 
@@ -16,5 +17,6 @@ if settings.ENV in ("development", "local", "test"):
 api_router.include_router(me_router)
 api_router.include_router(customers_router)
 api_router.include_router(transactions_router)
+api_router.include_router(voice_router)
 api_router.include_router(files_router)
 api_router.include_router(webhooks_router)

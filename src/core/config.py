@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     CLEANUP_WEBHOOK_SECRET: str = ""
     STALE_FILE_MAX_AGE_MINUTES: int = 60
 
+    # Google Gemini AI
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
     @field_validator("DEBUG", mode="before")
     @classmethod
     def parse_debug(cls, v: object) -> bool:
