@@ -18,17 +18,14 @@ Implementation order: **Voice-First Vertical Slice**, built **one feature at a t
     2. **AI Voice**: AI uses `POST /v1/customers/resolve` to match by `name`, `aliases`, or `phone`; if multiple match, returns candidates for the shopkeeper to select.
   - Endpoint/helper to learn new aliases when a shopkeeper disambiguates a duplicate name.
 
-- [ ] **3. Gemini Multimodal Voice Pipeline & Audio Persistence**
-  - Verify current Gemini API SDK/model capabilities and configure `GEMINI_API_KEY` following `OPTIONAL_SECRETS_RULES.md`.
-  - Persist uploaded voice recording to S3 (`File` model) when `voice_recording_consent` is enabled (with secure presigned access).
-  - Gemini Multimodal service: accepts audio + active conversational context + `preferred_language` -> transcribes speech (auto-detecting all 13 languages & code-switching), extracts structured intent (`create_customer`, `add_credit`, `record_payment`, `query_balance`, `supplier_credit`), extracts customer/supplier references & amount, flags uncertain/ambiguous fields, and generates a concise confirmation message in `preferred_language`.
+- [x] **3. Manual Customer Transactions & Audio Note**
+  - `Transaction` SQLModel table (scoped to `user_id` & `customer_id`) with `type` (`credit_given`, `payment_received`), `amount` (`NUMERIC(12, 2)`), `note`, optional `audio_file_id` (S3 `StoredFile`), `idempotency_key` (unique per user), and `balance_after`.
+  - Endpoints (`POST /v1/transactions`, `GET /v1/transactions`) that atomically update `Customer.outstanding_balance`, prevent duplicate submissions via `idempotency_key`, and activate attached `audio_file_id`.
 
-- [ ] **4. Customer Credit & Payment Transactions (Confirm-Before-Save)**
-  - `Transaction` SQLModel table (scoped to `user_id` & `customer_id`) with `type` (`credit_given`, `payment_received`, `correction`), `amount`, `idempotency_key`, `audio_file_id`, `transcript`, `detected_language`, and `balance_after`.
-  - Two-step confirm-before-save workflow:
-    1. Voice/manual command produces a pending proposal (never saved until confirmed; blocked if customer, amount, or type is ambiguous).
-    2. Confirmation endpoint (`POST /v1/transactions/confirm`) enforces `idempotency_key` to prevent duplicate submissions and atomically updates `Customer.outstanding_balance`.
-  - Support profile-scoped queries ("How much does Ramesh owe?") and conversational context ("He paid 200").
+- [ ] **4. Gemini Multimodal Voice Pipeline & Confirm-Before-Save**
+  - Verify current Gemini API SDK/model capabilities and configure `GEMINI_API_KEY` following `OPTIONAL_SECRETS_RULES.md`.
+  - Gemini Multimodal service: accepts audio + `preferred_language` -> transcribes speech (auto-detecting all 13 languages & code-switching), extracts structured intent (`create_customer`, `add_credit`, `record_payment`, `query_balance`, `supplier_credit`), extracts customer/supplier references & amount, flags uncertain/ambiguous fields, and generates a concise confirmation message in `preferred_language`.
+  - Two-step confirm-before-save voice flow (never save when customer, amount, or type is ambiguous).
 
 ---
 
