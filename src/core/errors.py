@@ -12,6 +12,7 @@ class ErrorCode(StrEnum):
     CONFLICT = "conflict"
     NOT_FOUND = "not_found"
     USER_NOT_FOUND = "user_not_found"
+    CUSTOMER_NOT_FOUND = "customer_not_found"
     FILE_NOT_FOUND = "file_not_found"
     DEPENDENCY_UNAVAILABLE = "dependency_unavailable"
     EXTERNAL_SERVICE_FAILED = "external_service_failed"
@@ -152,4 +153,13 @@ class FileNotFound(NotFoundError):
             "File not found.",
             code=ErrorCode.FILE_NOT_FOUND,
             context={"file_id": file_id},
+        )
+
+
+class CustomerNotFound(NotFoundError):
+    def __init__(self, customer_id: str) -> None:
+        super().__init__(
+            "Customer not found.",
+            code=ErrorCode.CUSTOMER_NOT_FOUND,
+            context={"customer_id": customer_id},
         )

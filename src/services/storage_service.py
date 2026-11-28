@@ -81,6 +81,28 @@ async def create_upload_url(
     return stored_file, upload_url
 
 
+async def activate_owned_file(
+    db: AsyncSession,
+    *,
+    file_id: UUID,
+    user_id: str,
+) -> StoredFile:
+    """Validates user ownership of a StoredFile and marks it active."""
+    result = await db.execute(
+        select(StoredFile).where(
+            col(StoredFile.id) == file_id,
+            col(StoredFile.uploaded_by_id) == user_id,
+        )
+    )
+    stored_file = result.scalar_one_or_none()
+    if stored_file is None:
+        raise FileNotFoundAppError(str(file_id))
+    if not stored_file.is_active:
+        stored_file.is_active = True
+        await db.flush()
+    return stored_file
+
+
 async def generate_download_url(
     db: AsyncSession,
     *,

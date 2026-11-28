@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from src.api.rest.auth import router as auth_router
+from src.api.rest.customers import router as customers_router
 from src.api.rest.files import router as files_router
 from src.api.rest.me import router as me_router
 from src.api.rest.webhooks import router as webhooks_router
@@ -12,5 +13,6 @@ if settings.ENV in ("development", "local", "test"):
     api_router.include_router(auth_router)
 
 api_router.include_router(me_router)
+api_router.include_router(customers_router)
 api_router.include_router(files_router)
 api_router.include_router(webhooks_router)

@@ -11,10 +11,11 @@ Implementation order: **Voice-First Vertical Slice**, built **one feature at a t
   - Alembic migration for new `users` columns (pending permission to run).
   - Endpoints to read and update user preferences (`GET /v1/me/preferences`, `PATCH /v1/me/preferences`).
 
-- [ ] **2. Customer Profiles, Aliases & Deterministic Entity Resolution**
-  - `Customer` SQLModel table (scoped to `user_id`, permanent UUID/string ID) with `name`, `aliases` (JSON list of learned nicknames/landmarks like `"Temple Ramesh"`), `phone`, `landmark`, `notes`, optional `photo_file_id` (S3 `File`), and `outstanding_balance`.
-  - CRUD + search endpoints.
-  - Deterministic entity resolution service (separate from LLM): matches customer references against `name`, `aliases`, `phone`, `landmark`, and optional conversational context; returns exact match, disambiguation candidates (with balances), or "not found".
+- [x] **2. Customer Profiles, Aliases & Deterministic Entity Resolution**
+  - `Customer` SQLModel table (scoped to `user_id`, permanent UUID ID) with `name`, `aliases` (JSON list of nicknames/landmarks like `"Ramesh near temple"`), `phone`, `notes`, optional `photo_file_id` (S3 `File`), `outstanding_balance` (`NUMERIC(12, 2)`), and `is_archived`.
+  - Two interaction modes:
+    1. **Manual**: Shopkeeper searches (`GET /v1/customers?q=`), taps a result to open the profile, and updates directly using `customer_id`.
+    2. **AI Voice**: AI uses `POST /v1/customers/resolve` to match by `name`, `aliases`, or `phone`; if multiple match, returns candidates for the shopkeeper to select.
   - Endpoint/helper to learn new aliases when a shopkeeper disambiguates a duplicate name.
 
 - [ ] **3. Gemini Multimodal Voice Pipeline & Audio Persistence**
