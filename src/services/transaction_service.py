@@ -5,6 +5,9 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from src.models.customer import Customer
+from src.models.ledger_party import PartyKind
+from src.models.supplier import Supplier
 from src.models.transaction import (
     CustomerTransaction,
     CustomerTransactionCreate,
@@ -12,6 +15,7 @@ from src.models.transaction import (
     SupplierTransaction,
     SupplierTransactionCreate,
     SupplierTransactionType,
+    TransactionHistoryItem,
 )
 from src.services import customer_service, storage_service, supplier_service
 
@@ -162,3 +166,92 @@ async def list_party_transactions[TTx: CustomerTransaction | SupplierTransaction
     stmt = stmt.order_by(col(model.created_at).desc()).offset(offset).limit(limit)
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+async def list_transactions(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    party_kind: PartyKind | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[TransactionHistoryItem]:
+    """Return transactions across customer and supplier ledgers, merged and sorted by time."""
+    fetch_count = offset + limit
+    items: list[TransactionHistoryItem] = []
+
+    if party_kind is None or party_kind == PartyKind.CUSTOMER:
+        cust_rows = list(
+            (
+                await db.execute(
+                    select(CustomerTransaction, Customer)
+                    .join(
+                        Customer,
+                        col(CustomerTransaction.customer_id) == col(Customer.id),
+                    )
+                    .where(col(CustomerTransaction.user_id) == user_id)
+                    .order_by(col(CustomerTransaction.created_at).desc())
+                    .limit(fetch_count)
+                )
+            ).all()
+        )
+        for ctx, cust in cust_rows:
+            items.append(
+                TransactionHistoryItem(
+                    id=ctx.id,
+                    party_kind=PartyKind.CUSTOMER,
+                    party_id=cust.id,
+                    party_name=cust.name,
+                    party_photo_file_id=cust.photo_file_id,
+                    type=ctx.type.value,
+                    amount=ctx.amount,
+                    note=ctx.note,
+                    created_at=_as_utc(ctx.created_at),
+                )
+            )
+
+    if party_kind is None or party_kind == PartyKind.SUPPLIER:
+        sup_rows = list(
+            (
+                await db.execute(
+                    select(SupplierTransaction, Supplier)
+                    .join(
+                        Supplier,
+                        col(SupplierTransaction.supplier_id) == col(Supplier.id),
+                    )
+                    .where(col(SupplierTransaction.user_id) == user_id)
+                    .order_by(col(SupplierTransaction.created_at).desc())
+                    .limit(fetch_count)
+                )
+            ).all()
+        )
+        for stx, sup in sup_rows:
+            items.append(
+                TransactionHistoryItem(
+                    id=stx.id,
+                    party_kind=PartyKind.SUPPLIER,
+                    party_id=sup.id,
+                    party_name=sup.name,
+                    party_photo_file_id=sup.photo_file_id,
+                    type=stx.type.value,
+                    amount=stx.amount,
+                    note=stx.note,
+                    created_at=_as_utc(stx.created_at),
+                )
+            )
+
+    items.sort(key=lambda item: item.created_at, reverse=True)
+    seen: set[tuple[PartyKind, UUID]] = set()
+    unique: list[TransactionHistoryItem] = []
+    for item in items:
+        key = (item.party_kind, item.id)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique[offset : offset + limit]

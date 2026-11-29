@@ -7,7 +7,7 @@ from src.models.file import StoredFile
 
 
 async def test_customer_transactions_require_auth(client: AsyncClient) -> None:
-    resp = await client.get("/v1/customer-transactions")
+    resp = await client.get("/v1/transactions/customer")
     assert resp.status_code == 401
     assert resp.json()["error"]["code"] == "authentication_required"
 
@@ -28,7 +28,7 @@ async def test_manual_credit_payment_idempotency_and_negative_balance(
 
     # 1. Credit given (+200.00)
     t1 = await client.post(
-        "/v1/customer-transactions",
+        "/v1/transactions/customer",
         headers=auth_headers,
         json={
             "customer_id": customer_id,
@@ -43,7 +43,7 @@ async def test_manual_credit_payment_idempotency_and_negative_balance(
 
     # 2. Idempotent retry does NOT double-charge
     t1_replay = await client.post(
-        "/v1/customer-transactions",
+        "/v1/transactions/customer",
         headers=auth_headers,
         json={
             "customer_id": customer_id,
@@ -57,7 +57,7 @@ async def test_manual_credit_payment_idempotency_and_negative_balance(
 
     # 3. Payment received exceeding balance (-50.00 change owed to customer)
     t2 = await client.post(
-        "/v1/customer-transactions",
+        "/v1/transactions/customer",
         headers=auth_headers,
         json={
             "customer_id": customer_id,
@@ -78,13 +78,13 @@ async def test_manual_credit_payment_idempotency_and_negative_balance(
     # Listing scoped to owner & customer
     list_own = (
         await client.get(
-            f"/v1/customer-transactions?customer_id={customer_id}", headers=auth_headers
+            f"/v1/transactions/customer?customer_id={customer_id}", headers=auth_headers
         )
     ).json()
     assert len(list_own) == 2
 
     list_other = (
-        await client.get("/v1/customer-transactions", headers=other_auth_headers)
+        await client.get("/v1/transactions/customer", headers=other_auth_headers)
     ).json()
     assert list_other == []
 
@@ -123,7 +123,7 @@ async def test_customer_transaction_audio_note_ownership_and_activation(
         )
     ).json()
     forbidden = await client.post(
-        "/v1/customer-transactions",
+        "/v1/transactions/customer",
         headers=other_auth_headers,
         json={
             "customer_id": other_cust["id"],
@@ -138,7 +138,7 @@ async def test_customer_transaction_audio_note_ownership_and_activation(
 
     # Owner attaches audio note -> activates StoredFile
     ok = await client.post(
-        "/v1/customer-transactions",
+        "/v1/transactions/customer",
         headers=auth_headers,
         json={
             "customer_id": customer["id"],
@@ -152,3 +152,70 @@ async def test_customer_transaction_audio_note_ownership_and_activation(
     assert UUID(ok.json()["audio_file_id"]) == audio.id
     await db_session.refresh(audio)
     assert audio.is_active is True
+
+
+async def test_history_endpoint(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+) -> None:
+    c1 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "History Cust"},
+        )
+    ).json()
+    s1 = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "History Sup"},
+        )
+    ).json()
+
+    await client.post(
+        "/v1/transactions/customer",
+        headers=auth_headers,
+        json={
+            "customer_id": c1["id"],
+            "type": "credit_given",
+            "amount": "300.00",
+            "idempotency_key": "hist-c1",
+        },
+    )
+    await client.post(
+        "/v1/transactions/supplier",
+        headers=auth_headers,
+        json={
+            "supplier_id": s1["id"],
+            "type": "credit_received",
+            "amount": "400.00",
+            "idempotency_key": "hist-s1",
+        },
+    )
+
+    # All history
+    hist_all = (await client.get("/v1/transactions", headers=auth_headers)).json()
+    assert len(hist_all) == 2
+    party_kinds = {item["party_kind"] for item in hist_all}
+    assert party_kinds == {"customer", "supplier"}
+
+    # Filter by supplier
+    hist_sup = (
+        await client.get(
+            "/v1/transactions?party_kind=supplier",
+            headers=auth_headers,
+        )
+    ).json()
+    assert len(hist_sup) == 1
+    assert hist_sup[0]["party_kind"] == "supplier"
+
+    # Filter by customer
+    hist_cust = (
+        await client.get(
+            "/v1/transactions?party_kind=customer",
+            headers=auth_headers,
+        )
+    ).json()
+    assert len(hist_cust) == 1
+    assert hist_cust[0]["party_kind"] == "customer"

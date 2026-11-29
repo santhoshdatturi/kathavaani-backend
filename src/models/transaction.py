@@ -3,8 +3,11 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel
 from sqlalchemy import Column, Numeric, UniqueConstraint
 from sqlmodel import Field, SQLModel
+
+from src.models.ledger_party import PartyKind
 
 
 class CustomerTransactionType(StrEnum):
@@ -102,4 +105,16 @@ class SupplierTransactionRead(SupplierTransactionBase):
     id: UUID
     idempotency_key: str
     balance_after: Decimal
+    created_at: datetime
+
+
+class TransactionHistoryItem(BaseModel):
+    id: UUID
+    party_kind: PartyKind
+    party_id: UUID
+    party_name: str
+    party_photo_file_id: UUID | None
+    type: str
+    amount: Decimal
+    note: str | None
     created_at: datetime

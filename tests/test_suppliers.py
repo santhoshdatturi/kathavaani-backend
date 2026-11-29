@@ -5,7 +5,7 @@ async def test_suppliers_and_supplier_transactions_require_auth(
     client: AsyncClient,
 ) -> None:
     assert (await client.get("/v1/suppliers")).status_code == 401
-    assert (await client.get("/v1/supplier-transactions")).status_code == 401
+    assert (await client.get("/v1/transactions/supplier")).status_code == 401
 
 
 async def test_supplier_crud_resolution_and_transactions_isolated_from_customers(
@@ -55,7 +55,7 @@ async def test_supplier_crud_resolution_and_transactions_isolated_from_customers
 
     # Record credit_received (+2000.00 owed to supplier)
     t1 = await client.post(
-        "/v1/supplier-transactions",
+        "/v1/transactions/supplier",
         headers=auth_headers,
         json={
             "supplier_id": supplier_id,
@@ -70,7 +70,7 @@ async def test_supplier_crud_resolution_and_transactions_isolated_from_customers
 
     # Idempotent replay returns 200 without duplicating
     t1_replay = await client.post(
-        "/v1/supplier-transactions",
+        "/v1/transactions/supplier",
         headers=auth_headers,
         json={
             "supplier_id": supplier_id,
@@ -84,7 +84,7 @@ async def test_supplier_crud_resolution_and_transactions_isolated_from_customers
 
     # Record payment_made (-750.00)
     t2 = await client.post(
-        "/v1/supplier-transactions",
+        "/v1/transactions/supplier",
         headers=auth_headers,
         json={
             "supplier_id": supplier_id,
