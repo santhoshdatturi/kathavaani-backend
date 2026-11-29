@@ -7,6 +7,8 @@ from httpx import AsyncClient
 from src.core.config import settings
 from src.models.transaction import CustomerTransactionType, SupplierTransactionType
 from src.models.voice import (
+    ReminderAmountMode,
+    ReminderTone,
     VoiceAction,
     VoiceBatchExtractionItem,
     VoiceCandidateSelection,
@@ -15,6 +17,7 @@ from src.models.voice import (
     VoiceExtraction,
     VoicePartyDetails,
     VoicePartyExtraction,
+    VoiceReminderFilter,
     VoiceSupplierExtraction,
     VoiceSupplierTransactionData,
 )
@@ -113,6 +116,8 @@ async def test_customer_and_supplier_voice_extract_structured_output(
     assert c_resp.json() == {
         "action": "customer_transaction",
         "transaction": {"type": "credit_given", "amount": "200.00"},
+        "reminder_filter": None,
+        "reminder": None,
         "error_message": None,
     }
 
@@ -851,3 +856,222 @@ async def test_voice_batch_extracts_and_resolves_multiple_entries(
         )
     assert empty_batch.status_code == 200
     assert empty_batch.json()["action"] == "unknown"
+
+
+async def test_voice_and_rest_payment_reminders(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await client.patch(
+        "/v1/me/preferences",
+        headers=auth_headers,
+        json={
+            "preferred_language": "en",
+            "shop_name": "Sri Sai Kirana",
+            "upi_id": "srisai@okicici",
+        },
+    )
+
+    c_high = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Ramesh Kumar", "phone": "9876543210"},
+        )
+    ).json()
+    c_mid = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Suresh Reddy", "phone": "9123456780"},
+        )
+    ).json()
+    c_zero = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Zero Due Customer"},
+        )
+    ).json()
+
+    await client.post(
+        "/v1/transactions/customer",
+        headers=auth_headers,
+        json={
+            "customer_id": c_high["id"],
+            "type": "credit_given",
+            "amount": "2400.00",
+            "idempotency_key": "rem-tx-1",
+        },
+    )
+    await client.post(
+        "/v1/transactions/customer",
+        headers=auth_headers,
+        json={
+            "customer_id": c_mid["id"],
+            "type": "credit_given",
+            "amount": "800.00",
+            "idempotency_key": "rem-tx-2",
+        },
+    )
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    # 1. Named customer payment request drafts localized message with shop_name and upi_id
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.PAYMENT_REQUEST,
+                party_variants=["Ramesh Kumar"],
+                reminder_filter=VoiceReminderFilter(tone=ReminderTone.POLITE),
+            ),
+        ),
+        patch(
+            "src.services.reminder_service._generate_drafts_sync",
+            side_effect=RuntimeError("skip live llm"),
+        ),
+    ):
+        named_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert named_resp.status_code == 200
+    named_data = named_resp.json()
+    assert named_data["action"] == "payment_request"
+    assert named_data["customer_resolution"]["status"] == "matched"
+    rem = named_data["reminder"]
+    assert rem["mode"] == "single"
+    assert rem["shop_name"] == "Sri Sai Kirana"
+    assert rem["upi_id"] == "srisai@okicici"
+    assert len(rem["entries"]) == 1
+    assert rem["entries"][0]["customer"]["id"] == c_high["id"]
+    assert rem["amount_mode"] == "open"
+    assert rem["entries"][0]["requested_amount"] is None
+    assert "2,400" in rem["entries"][0]["message"]
+    assert "Sri Sai Kirana" in rem["entries"][0]["message"]
+
+    # 1b. Specified/promised amount puts exact requested_amount for QR
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.PAYMENT_REQUEST,
+                party_variants=["Ramesh Kumar"],
+                reminder_filter=VoiceReminderFilter(
+                    amount_mode=ReminderAmountMode.SPECIFIED,
+                    requested_amount=Decimal("500"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.reminder_service._generate_drafts_sync",
+            side_effect=RuntimeError("skip live llm"),
+        ),
+    ):
+        partial_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert partial_resp.status_code == 200
+    partial_rem = partial_resp.json()["reminder"]
+    assert partial_rem["amount_mode"] == "specified"
+    assert partial_rem["entries"][0]["requested_amount"] == "500.00"
+    assert "500" in partial_rem["entries"][0]["message"]
+
+    # 1c. Explicit full payment request via customer-scoped endpoint /v1/voice/customers/{id}
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceCustomerExtraction(
+                action=VoiceAction.PAYMENT_REQUEST,
+                reminder_filter=VoiceReminderFilter(
+                    amount_mode=ReminderAmountMode.FULL
+                ),
+            ),
+        ),
+        patch(
+            "src.services.reminder_service._generate_drafts_sync",
+            side_effect=RuntimeError("skip live llm"),
+        ),
+    ):
+        cust_voice_rem = await client.post(
+            f"/v1/voice/customers/{c_high['id']}",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert cust_voice_rem.status_code == 200
+    cust_rem_data = cust_voice_rem.json()
+    assert cust_rem_data["action"] == "payment_request"
+    assert cust_rem_data["reminder"]["amount_mode"] == "full"
+    assert cust_rem_data["reminder"]["entries"][0]["requested_amount"] == "2400.00"
+
+    # 2. Named customer with zero balance resolves customer but emits no due entries
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.PAYMENT_REQUEST,
+            party_variants=["Zero Due Customer"],
+        ),
+    ):
+        zero_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert zero_resp.status_code == 200
+    zero_data = zero_resp.json()
+    assert zero_data["customer_resolution"]["customer"]["id"] == c_zero["id"]
+    assert zero_data["reminder"]["entries"] == []
+
+    # 3. Filtered payment request ("above 1000") fetches matching positive-due customers sorted highest first
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.PAYMENT_REQUEST,
+                party_variants=[],
+                reminder_filter=VoiceReminderFilter(
+                    min_amount=Decimal("1000"),
+                    top_n=5,
+                    tone=ReminderTone.FIRM,
+                ),
+            ),
+        ),
+        patch(
+            "src.services.reminder_service._generate_drafts_sync",
+            side_effect=RuntimeError("skip live llm"),
+        ),
+    ):
+        filtered_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert filtered_resp.status_code == 200
+    filt_rem = filtered_resp.json()["reminder"]
+    assert filt_rem["mode"] == "filtered"
+    assert [e["customer"]["id"] for e in filt_rem["entries"]] == [c_high["id"]]
+
+    # 4. REST POST /v1/reminders/draft supports tone & language override
+    with patch(
+        "src.services.reminder_service._generate_drafts_sync",
+        side_effect=RuntimeError("skip live llm"),
+    ):
+        draft_resp = await client.post(
+            "/v1/reminders/draft",
+            headers=auth_headers,
+            json={
+                "customer_ids": [c_mid["id"]],
+                "tone": "firm",
+                "language": "te",
+            },
+        )
+    assert draft_resp.status_code == 200
+    draft_data = draft_resp.json()
+    assert len(draft_data["entries"]) == 1
+    assert "800" in draft_data["entries"][0]["message"]
+    assert "srisai@okicici" in draft_data["entries"][0]["message"]

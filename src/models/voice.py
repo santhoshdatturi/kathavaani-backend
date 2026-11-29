@@ -3,7 +3,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from src.models.customer import CustomerResolutionResult
+from src.models.customer import CustomerRead, CustomerResolutionResult
 from src.models.supplier import SupplierResolutionResult
 from src.models.transaction import CustomerTransactionType, SupplierTransactionType
 
@@ -17,8 +17,71 @@ class VoiceAction(StrEnum):
     SEARCH_CUSTOMER = "search_customer"
     SEARCH_SUPPLIER = "search_supplier"
     SEARCH_PARTY = "search_party"
+    PAYMENT_REQUEST = "payment_request"
     BATCH = "batch"
     UNKNOWN = "unknown"
+
+
+class ReminderTone(StrEnum):
+    POLITE = "polite"
+    FIRM = "firm"
+
+
+class VoiceReminderMode(StrEnum):
+    SINGLE = "single"
+    FILTERED = "filtered"
+
+
+class ReminderAmountMode(StrEnum):
+    OPEN = "open"
+    SPECIFIED = "specified"
+    FULL = "full"
+
+
+class VoiceReminderFilter(BaseModel):
+    min_amount: Decimal | None = Field(
+        default=None,
+        description="Minimum pending balance in rupees if filtering overdue customers (e.g. 1000), else null.",
+    )
+    top_n: int | None = Field(
+        default=None,
+        ge=1,
+        le=20,
+        description="Maximum number of top overdue customers requested (e.g. 3 for 'top 3'), else null.",
+    )
+    amount_mode: ReminderAmountMode = Field(
+        default=ReminderAmountMode.OPEN,
+        description=(
+            "'full' ONLY when user explicitly asks for full/complete/total payment; "
+            "'specified' ONLY when user specifies a partial or promised rupee amount to collect; "
+            "'open' otherwise (default, so customer can pay any partial or full amount)."
+        ),
+    )
+    requested_amount: Decimal | None = Field(
+        default=None,
+        description="Positive specific/promised rupee amount ONLY when amount_mode is 'specified' (e.g. 500), else null.",
+    )
+    tone: ReminderTone = Field(
+        default=ReminderTone.POLITE,
+        description="'firm' if asked for a strict/urgent reminder; 'polite' otherwise.",
+    )
+
+
+class VoiceReminderCustomerEntry(BaseModel):
+    customer: CustomerRead
+    requested_amount: Decimal | None = None
+    message: str
+
+
+class VoiceReminderPayload(BaseModel):
+    mode: VoiceReminderMode = VoiceReminderMode.SINGLE
+    amount_mode: ReminderAmountMode = ReminderAmountMode.OPEN
+    tone: ReminderTone = ReminderTone.POLITE
+    min_amount: Decimal | None = None
+    top_n: int | None = None
+    shop_name: str | None = None
+    upi_id: str | None = None
+    entries: list[VoiceReminderCustomerEntry] = Field(default_factory=list)
 
 
 class VoicePartyDetails(BaseModel):
@@ -76,13 +139,34 @@ class VoiceSupplierTransactionData(BaseModel):
 
 
 class VoiceCustomerExtraction(BaseModel):
+    spoken_intent: str | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Short English summary of what the speaker wants and whether money ALREADY moved (completed) "
+            "or is being requested/collected via QR, message, or reminder (not yet paid)."
+        ),
+    )
     action: VoiceAction = Field(
         default=VoiceAction.UNKNOWN,
-        description="'customer_transaction' if recording credit or payment; 'unknown' if unintelligible or unrelated.",
+        description=(
+            "'payment_request' when asking to send a QR, payment link, message, WhatsApp, or reminder, OR when the "
+            "customer wants/promised/intends to pay (not yet completed); "
+            "'customer_transaction' ONLY when credit or payment ALREADY happened; "
+            "'unknown' if unintelligible or unrelated."
+        ),
     )
     transaction: VoiceCustomerTransactionData | None = Field(
         default=None,
-        description="Extracted customer transaction details when action is 'customer_transaction'.",
+        description="Populate ONLY when action is 'customer_transaction'.",
+    )
+    reminder_filter: VoiceReminderFilter | None = Field(
+        default=None,
+        description="Populate ONLY when action is 'payment_request'.",
+    )
+    reminder: VoiceReminderPayload | None = Field(
+        default=None,
+        description="Leave null during extraction; populated server-side when action is 'payment_request'.",
     )
     error_message: str | None = Field(
         default=None,
@@ -154,30 +238,34 @@ class VoiceBatchExtractionItem(BaseModel):
 
 
 class VoiceExtraction(BaseModel):
+    spoken_intent: str | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Short English summary of the speaker's intent and tense: completed transaction, "
+            "requesting payment / sending QR or message, account enquiry/search, or adding a party."
+        ),
+    )
     action: VoiceAction = Field(
         default=VoiceAction.UNKNOWN,
         description=(
-            "'batch' ONLY when the shopkeeper dictates 2 or more distinct transactions or party creations in one recording; "
-            "'supplier_transaction' ONLY when recording a single supplier/vendor credit or payment event (usually with a specific rupee amount); "
-            "'customer_transaction' ONLY when recording a single customer credit or payment event (usually with a specific rupee amount); "
-            "'create_customer' when clearly asked to add/create a new customer; "
-            "'create_supplier' when clearly asked to add/create a new supplier/wholesaler/vendor; "
-            "'create_party' when asked to add/create a new person/shop/party without specifying customer or supplier; "
-            "'search_customer' when asking/searching/opening ONLY for an explicitly named 'customer'; "
-            "'search_supplier' when asking/searching/opening ONLY for an explicitly named 'supplier'/'vendor'; "
-            "'search_party' for ANY account enquiry, balance/due question ('how much', 'entha', 'kitna', 'what is', 'baki'), "
-            "or search/find/open/show request without saying the word 'customer' or 'supplier' — NEVER classify a question with no amount to record as a transaction; "
-            "'unknown' if unintelligible, incomplete transaction fragment, or not a ledger command. Never guess."
+            "'payment_request' when collecting/requesting payment or sending a QR, message, WhatsApp, or reminder "
+            "(including when a customer wants/intends/promised to pay—never classify future/wanted payments as transactions); "
+            "'search_party' / 'search_customer' / 'search_supplier' for balance questions or finding/opening an account; "
+            "'create_customer' / 'create_supplier' / 'create_party' when adding a new party; "
+            "'customer_transaction' / 'supplier_transaction' ONLY for a single COMPLETED credit or payment event; "
+            "'batch' ONLY for 2+ completed transactions in one recording; "
+            "'unknown' if unintelligible or incomplete."
         ),
     )
     party_variants: list[str] = Field(
         default_factory=list,
         description=(
-            "Spoken customer or supplier reference(s) for database matching when recording a single transaction or searching. "
+            "Spoken customer or supplier reference(s) for database matching when recording a transaction, searching, or requesting payment. "
             "Put the primary exact spoken name, alias, or phone number first, followed by up to 4 likely "
             "Indian phonetic spelling variants, spoken aliases, phone number forms, or business suffix "
             "abbreviations/expansions (e.g. ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']). "
-            "Empty list for party creation, 'batch', or 'unknown'."
+            "Empty list for party creation, filtered overdue payment_request, 'batch', or 'unknown'."
         ),
     )
     customer_transaction: VoiceCustomerTransactionData | None = Field(
@@ -201,6 +289,10 @@ class VoiceExtraction(BaseModel):
             "Populate ONLY when action is 'batch' (2 or more customer_transaction items OR 2 or more supplier_transaction items, up to 10 items). "
             "Empty list for all single-command actions."
         ),
+    )
+    reminder_filter: VoiceReminderFilter | None = Field(
+        default=None,
+        description="Populate ONLY when action is 'payment_request'; otherwise null.",
     )
     error_message: str | None = Field(
         default=None,
@@ -240,4 +332,5 @@ class VoiceResponse(BaseModel):
     supplier_resolution: SupplierResolutionResult | None = None
     party_details: VoicePartyDetails | None = None
     batch_items: list[VoiceBatchItem] = Field(default_factory=list)
+    reminder: VoiceReminderPayload | None = None
     error_message: str | None = None

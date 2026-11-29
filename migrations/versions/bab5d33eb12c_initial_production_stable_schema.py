@@ -1,8 +1,8 @@
-"""schema_update
+"""initial_production_stable_schema
 
-Revision ID: 6534f8582cba
+Revision ID: bab5d33eb12c
 Revises:
-Create Date: 2026-11-29 09:54:55.992161
+Create Date: 2026-11-29 22:37:50.687740
 
 """
 
@@ -14,7 +14,7 @@ import sqlmodel.sql.sqltypes
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "6534f8582cba"
+revision: str = "bab5d33eb12c"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -47,6 +47,12 @@ def upgrade() -> None:
         ),
         sa.Column("onboarding_completed", sa.Boolean(), nullable=False),
         sa.Column("voice_recording_consent", sa.Boolean(), nullable=False),
+        sa.Column(
+            "shop_name", sqlmodel.sql.sqltypes.AutoString(length=120), nullable=True
+        ),
+        sa.Column(
+            "upi_id", sqlmodel.sql.sqltypes.AutoString(length=120), nullable=True
+        ),
         sa.Column("email", sqlmodel.sql.sqltypes.AutoString(), nullable=True),
         sa.Column(
             "display_name", sqlmodel.sql.sqltypes.AutoString(length=120), nullable=False
@@ -101,7 +107,6 @@ def upgrade() -> None:
         "customers",
         sa.Column("name", sqlmodel.sql.sqltypes.AutoString(length=120), nullable=False),
         sa.Column("phone", sqlmodel.sql.sqltypes.AutoString(length=20), nullable=True),
-        sa.Column("notes", sqlmodel.sql.sqltypes.AutoString(length=500), nullable=True),
         sa.Column("aliases", sa.JSON(), nullable=False),
         sa.Column("photo_file_id", sa.Uuid(), nullable=True),
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -138,7 +143,6 @@ def upgrade() -> None:
         "suppliers",
         sa.Column("name", sqlmodel.sql.sqltypes.AutoString(length=120), nullable=False),
         sa.Column("phone", sqlmodel.sql.sqltypes.AutoString(length=20), nullable=True),
-        sa.Column("notes", sqlmodel.sql.sqltypes.AutoString(length=500), nullable=True),
         sa.Column("aliases", sa.JSON(), nullable=False),
         sa.Column("photo_file_id", sa.Uuid(), nullable=True),
         sa.Column("id", sa.Uuid(), nullable=False),

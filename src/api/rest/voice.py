@@ -92,6 +92,9 @@ async def extract_customer_voice(
         audio_bytes=audio_bytes,
         mime_type=mime_type,
         customer_name=customer.name,
+        db=db,
+        user_id=current_user_id,
+        customer=customer,
     )
 
 

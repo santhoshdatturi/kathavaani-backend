@@ -24,6 +24,8 @@ async def test_get_default_preferences(
         "preferred_language": "en",
         "onboarding_completed": False,
         "voice_recording_consent": False,
+        "shop_name": None,
+        "upi_id": None,
     }
 
 
@@ -38,6 +40,8 @@ async def test_update_and_persist_preferences(
             "preferred_language": "te",
             "onboarding_completed": True,
             "voice_recording_consent": True,
+            "shop_name": "  Sri Sai   Kirana ",
+            "upi_id": "srisai@okicici",
         },
     )
     assert update_resp.status_code == 200
@@ -45,6 +49,8 @@ async def test_update_and_persist_preferences(
         "preferred_language": "te",
         "onboarding_completed": True,
         "voice_recording_consent": True,
+        "shop_name": "Sri Sai Kirana",
+        "upi_id": "srisai@okicici",
     }
 
     # Partial update preserves other fields
@@ -58,6 +64,8 @@ async def test_update_and_persist_preferences(
         "preferred_language": "te",
         "onboarding_completed": True,
         "voice_recording_consent": False,
+        "shop_name": "Sri Sai Kirana",
+        "upi_id": "srisai@okicici",
     }
 
     # Subsequent GET reflects persisted state
@@ -67,6 +75,8 @@ async def test_update_and_persist_preferences(
         "preferred_language": "te",
         "onboarding_completed": True,
         "voice_recording_consent": False,
+        "shop_name": "Sri Sai Kirana",
+        "upi_id": "srisai@okicici",
     }
 
 
@@ -80,3 +90,10 @@ async def test_update_preferences_rejects_unsupported_language(
         json={"preferred_language": "fr"},
     )
     assert response.status_code == 422
+
+    bad_upi = await client.patch(
+        "/v1/me/preferences",
+        headers=auth_headers,
+        json={"upi_id": "not-a-valid-upi"},
+    )
+    assert bad_upi.status_code == 422

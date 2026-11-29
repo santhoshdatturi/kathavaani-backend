@@ -15,6 +15,8 @@ from src.models.customer import Customer, CustomerRead, CustomerResolutionResult
 from src.models.ledger_party import EntityResolutionStatus, PartyKind
 from src.models.supplier import Supplier, SupplierRead, SupplierResolutionResult
 from src.models.voice import (
+    ReminderAmountMode,
+    ReminderTone,
     VoiceAction,
     VoiceBatchExtractionItem,
     VoiceBatchItem,
@@ -24,11 +26,14 @@ from src.models.voice import (
     VoiceExtraction,
     VoicePartyDetails,
     VoicePartyExtraction,
+    VoiceReminderFilter,
+    VoiceReminderMode,
+    VoiceReminderPayload,
     VoiceResponse,
     VoiceSupplierExtraction,
     VoiceSupplierTransactionData,
 )
-from src.services import party_service
+from src.services import customer_service, party_service, reminder_service
 
 logger = logging.getLogger(__name__)
 
@@ -280,26 +285,63 @@ async def extract_party_details_voice(
     )
 
 
+def _parse_reminder_options(
+    reminder_filter: VoiceReminderFilter | None,
+) -> tuple[
+    ReminderTone, Decimal | None, int | None, ReminderAmountMode, Decimal | None
+]:
+    if reminder_filter is None:
+        return ReminderTone.POLITE, None, None, ReminderAmountMode.OPEN, None
+    min_amount = (
+        reminder_filter.min_amount
+        if reminder_filter.min_amount is not None
+        and reminder_filter.min_amount > Decimal("0")
+        else None
+    )
+    requested_amount = (
+        reminder_filter.requested_amount
+        if reminder_filter.requested_amount is not None
+        and reminder_filter.requested_amount > Decimal("0")
+        else None
+    )
+    amount_mode = reminder_filter.amount_mode
+    if amount_mode == ReminderAmountMode.SPECIFIED and requested_amount is None:
+        amount_mode = ReminderAmountMode.OPEN
+    elif requested_amount is not None and amount_mode == ReminderAmountMode.OPEN:
+        amount_mode = ReminderAmountMode.SPECIFIED
+    if amount_mode != ReminderAmountMode.SPECIFIED:
+        requested_amount = None
+    return (
+        reminder_filter.tone,
+        min_amount,
+        reminder_filter.top_n,
+        amount_mode,
+        requested_amount,
+    )
+
+
 async def extract_customer_voice(
     *,
     audio_bytes: bytes,
     mime_type: str,
     customer_name: str,
+    db: AsyncSession | None = None,
+    user_id: str | None = None,
+    customer: Customer | None = None,
 ) -> VoiceCustomerExtraction:
-    """Extracts structured customer transaction data for a known customer."""
+    """Extracts customer transaction or reminder intent for a known customer."""
     prompt = (
         f"You are interpreting a kirana shopkeeper's voice command for customer '{customer_name}'.\n"
         f"{_LANGUAGE_NOTE}\n"
-        "Determine:\n"
-        "- action: 'customer_transaction' if recording credit or payment; 'unknown' if unintelligible or unrelated.\n"
-        "- transaction (when action is 'customer_transaction'):\n"
-        "  - type: 'credit_given' when adding credit/dues to the customer's account "
-        "(e.g. 'add 200', '200 add cheyyi', '200 likh do', '200 udhar'); "
-        "'payment_received' when the customer paid money "
-        "(e.g. 'paid 100', '100 ichadu', '100 diya', 'received 100'). Return null if unclear.\n"
-        "  - amount: positive numeric rupee amount (e.g. 200 or 12.50), or null if unclear.\n"
-        "- error_message (when action is 'unknown'): brief clear prompt asking the user to say it again clearly.\n"
-        "Never guess or invent values."
+        "First summarize meaning and tense in `spoken_intent`, then classify:\n"
+        "- 'payment_request': user wants to collect/request payment, send QR/message/WhatsApp/reminder, "
+        "or says the customer wants/promised/will pay later.\n"
+        "  - reminder_filter.amount_mode: 'full' if full balance requested, 'specified' (+ requested_amount) "
+        "if a specific amount is stated, else 'open'.\n"
+        "- 'customer_transaction': ONLY when a credit or payment ALREADY happened (past/completed).\n"
+        "  - transaction.type: 'credit_given' (added credit) or 'payment_received' (customer already paid).\n"
+        "- 'unknown': only if unintelligible or unrelated (set brief error_message).\n"
+        "Never invent values."
     )
     result = await generate_structured_from_audio(
         audio_bytes=audio_bytes,
@@ -308,8 +350,30 @@ async def extract_customer_voice(
         response_schema=VoiceCustomerExtraction,
     )
     _sanitize_tx(result.transaction)
-    if result.action == VoiceAction.UNKNOWN:
+    if result.action == VoiceAction.PAYMENT_REQUEST:
         result.transaction = None
+        (
+            tone,
+            _,
+            _,
+            amount_mode,
+            requested_amount,
+        ) = _parse_reminder_options(result.reminder_filter)
+        if db is not None and user_id is not None and customer is not None:
+            result.reminder = await reminder_service.build_reminder_payload(
+                db,
+                user_id,
+                customers=[customer],
+                mode=VoiceReminderMode.SINGLE,
+                tone=tone,
+                amount_mode=amount_mode,
+                requested_amount=requested_amount,
+            )
+    else:
+        result.reminder_filter = None
+        result.reminder = None
+        if result.action == VoiceAction.UNKNOWN:
+            result.transaction = None
     result.error_message = _clean_error_message(result.action, result.error_message)
     return result
 
@@ -709,6 +773,7 @@ async def _resolve_single_action_response(
     resolvable_actions = {
         VoiceAction.CUSTOMER_TRANSACTION,
         VoiceAction.SUPPLIER_TRANSACTION,
+        VoiceAction.PAYMENT_REQUEST,
         *search_actions,
     }
     variants = (
@@ -721,8 +786,60 @@ async def _resolve_single_action_response(
 
     customer_resolution: CustomerResolutionResult | None = None
     supplier_resolution: SupplierResolutionResult | None = None
+    reminder: VoiceReminderPayload | None = None
 
-    if extracted.action in {
+    if extracted.action == VoiceAction.PAYMENT_REQUEST:
+        (
+            tone,
+            min_amount,
+            top_n,
+            amount_mode,
+            requested_amount,
+        ) = _parse_reminder_options(extracted.reminder_filter)
+        if variants:
+            customer_resolution, _ = await _resolve_search_and_transactions(
+                db=db,
+                user_id=user_id,
+                party_variants=variants,
+                include_customers=True,
+                include_suppliers=False,
+                party_role="customer",
+            )
+            matched_customers: list[Customer] = []
+            if (
+                customer_resolution is not None
+                and customer_resolution.status == EntityResolutionStatus.MATCHED
+                and customer_resolution.customer is not None
+            ):
+                owned = await customer_service.get_owned_customer(
+                    db, user_id, customer_resolution.customer.id
+                )
+                matched_customers = [owned]
+            reminder = await reminder_service.build_reminder_payload(
+                db,
+                user_id,
+                customers=matched_customers,
+                mode=VoiceReminderMode.SINGLE,
+                tone=tone,
+                amount_mode=amount_mode,
+                requested_amount=requested_amount,
+            )
+        else:
+            overdue = await reminder_service.list_overdue_customers(
+                db, user_id, min_amount=min_amount, top_n=top_n
+            )
+            reminder = await reminder_service.build_reminder_payload(
+                db,
+                user_id,
+                customers=overdue,
+                mode=VoiceReminderMode.FILTERED,
+                tone=tone,
+                amount_mode=amount_mode,
+                requested_amount=requested_amount,
+                min_amount=min_amount,
+                top_n=top_n,
+            )
+    elif extracted.action in {
         VoiceAction.CUSTOMER_TRANSACTION,
         VoiceAction.SEARCH_CUSTOMER,
     }:
@@ -773,6 +890,7 @@ async def _resolve_single_action_response(
         customer_resolution=customer_resolution,
         supplier_resolution=supplier_resolution,
         party_details=party_details,
+        reminder=reminder,
         error_message=error_message,
     )
 
@@ -788,53 +906,28 @@ async def extract_voice(
     prompt = (
         "You are interpreting a kirana shopkeeper's voice command.\n"
         f"{_LANGUAGE_NOTE}\n"
-        "Extract structured fields according to the response schema.\n"
-        "Single command vs Multi-entry ('batch'):\n"
-        "- If the recording has ONLY ONE command (1 transaction, 1 search/enquiry, or 1 party creation), "
-        "populate the top-level action and fields as usual, and leave batch_items=[].\n"
-        "- If the recording dictates TWO OR MORE transactions of ONE party kind in one breath "
-        "(either multiple customers: 'Ramesh credit 3300, Santosh 5000', 'Ramesh took 450, Suresh paid 1000', "
-        "OR multiple suppliers when explicitly mentioning suppliers/vendors/mills: 'paid 2500 to Subbayya suppliers, owe 4000 to Lakshmi supplier'), "
-        "set action='batch' and put each transaction into batch_items (up to 10 items, all using the SAME transaction action).\n"
-        "CRITICAL — Customer vs Supplier classification:\n"
-        "- DEFAULT TO 'customer_transaction' whenever a name/person is logged with credit/payment (e.g. 'Ramesh 3300 credit, Santosh 5000' -> customer_transaction/credit_given).\n"
-        "- Choose 'supplier_transaction' ONLY when the speaker explicitly mentions a supplier/vendor/wholesaler/mill or clearly states buying stock from a supplier or paying a supplier.\n"
-        "Only choose a transaction, batch, creation, or search action when spoken clearly; "
-        "do NOT default to customer_transaction—if audio is unintelligible or incomplete, set action to 'unknown' "
-        "and fill error_message telling the user to say it clearly again.\n"
-        "CRITICAL — Question/Enquiry vs Recording Transaction (in ANY language or mixed speech):\n"
-        "- If the speaker is ASKING a question about a balance/amount/account (e.g. 'how much', 'what is', 'check', "
-        "'entha', 'kitna', 'evvalavu', 'eshtu', 'ethra', 'koto', 'kiti', 'ketlu', 'kinna', 'kete', 'kiman', 'baki') "
-        "with NO specific rupee amount being recorded, it is an ENQUIRY—NEVER return 'customer_transaction', "
-        "'supplier_transaction', or 'batch'.\n"
-        "- For any search/open/enquiry, ALWAYS use action='search_party' (searches both customers & suppliers) UNLESS the speaker explicitly "
-        "used the word 'customer' (-> 'search_customer') or 'supplier'/'vendor'/'wholesaler' (-> 'search_supplier').\n"
-        "Examples for search, open, or enquiry:\n"
-        "- 'Laxmi rice mill ki nenu entha pay cheyyali' / 'How much do I pay Subbayya?' / 'Subbayya ki entha ivvali?' -> "
-        "action='search_party', party_variants=['Laxmi Rice Mill', 'Lakshmi Rice Mill', 'Laxmi Mill']\n"
-        "- 'Ramesh naku entha ivvali?' / 'Ramesh kitna dega?' / 'What is Ramesh balance?' / 'Open 9876543210' -> "
-        "action='search_party', party_variants=['Ramesh']\n"
-        "- 'Search customer Ramesh' / 'Open Ramesh customer page' -> action='search_customer', party_variants=['Ramesh']\n"
-        "- 'Find supplier Subbaiah Limited' / 'Check supplier Subbayya balance' -> "
-        "action='search_supplier', party_variants=['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']\n"
-        "Examples for party creation:\n"
-        "- 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> action='create_customer', "
-        "party_details={name:'Ramesh Kumar', phone:'9876543210', aliases_text:'Temple Ramesh'}\n"
-        "- 'Add supplier Subbayya Ltd phone 2390857023' -> action='create_supplier', "
-        "party_details={name:'Subbayya Ltd', phone:'2390857023', aliases_text:null}\n"
-        "- 'Add new party Suresh 9123456780' (no customer/supplier stated) -> action='create_party', "
-        "party_details={name:'Suresh', phone:'9123456780', aliases_text:null}\n"
-        "Examples for party_variants on transactions and searches (primary spoken form first):\n"
-        "- 'Subbaiah Limited' -> ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd', 'Subbayya Limited']\n"
-        "- 'Lakshmi Mill' -> ['Lakshmi Mill', 'Laxmi Mill', 'Lakshmi Mills']\n"
-        "- 'Santosh' -> ['Santosh', 'Santhosh']\n"
-        "- 'Ramesh Reddy' -> ['Ramesh Reddy', 'Ramesh Reddi', 'Ramesh Redy']\n"
-        "- 'Sri Sai Traders' -> ['Sri Sai Traders', 'Sree Sai Traders']\n"
-        "- '9000011111' -> ['9000011111']\n"
-        "Examples for customer transactions: 'Ramesh account lo 200 add cheyyi' -> customer_transaction/credit_given 200; "
-        "'Ramesh paid 100' -> customer_transaction/payment_received 100.\n"
-        "Examples for supplier transactions: 'I owe the rice supplier 2000' -> supplier_transaction/credit_received 2000; "
-        "'paid milk supplier 500' -> supplier_transaction/payment_made 500.\n"
+        "First summarize meaning and tense in `spoken_intent`, then classify `action` and extract structured fields.\n"
+        "1. Payment Request / QR / Reminder (`payment_request`):\n"
+        "- Choose when asking to request/collect money, send a QR, payment link, message, WhatsApp, or reminder—"
+        "including when a customer wants, intends, or promised to pay later (not yet paid). Never log future/wanted payments as transactions.\n"
+        "- Set `reminder_filter`: `amount_mode`='specified' (+ `requested_amount`) when an amount is requested/promised "
+        "(e.g. 'Ramesh wants to send 400 rupees have to send QR' -> requested_amount=400), 'full' for full balance, or 'open' otherwise.\n"
+        "- For overdue-list requests ('Remind top 3 overdue customers', 'over 1000'), leave `party_variants=[]` and set `top_n` or `min_amount`.\n"
+        "2. Question / Search (`search_party` / `search_customer` / `search_supplier`):\n"
+        "- Use for any balance question, account enquiry, or open/find request with no transaction to record "
+        "(e.g. 'How much do I pay Subbayya?', 'Ramesh kitna dega?', 'Open 9876543210').\n"
+        "- Default to `search_party` (searches both) unless 'customer' (`search_customer`) or 'supplier'/'vendor' (`search_supplier`) is explicitly stated.\n"
+        "3. Party Creation (`create_customer` / `create_supplier` / `create_party`):\n"
+        "- E.g. 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> `create_customer`, "
+        "'Add supplier Subbayya Ltd 2390857023' -> `create_supplier`, or `create_party` if customer/supplier is unspecified.\n"
+        "4. Completed Transactions (`customer_transaction` / `supplier_transaction` / `batch`):\n"
+        "- ONLY when money or goods ALREADY changed hands. Default completed transactions to customer unless supplier/vendor/mill is indicated.\n"
+        "- Examples: 'Ramesh account lo 200 add cheyyi' -> customer/credit_given 200; 'Ramesh paid 100' -> customer/payment_received 100; "
+        "'I owe rice supplier 2000' -> supplier/credit_received 2000; 'paid milk supplier 500' -> supplier/payment_made 500.\n"
+        "- If 2+ completed entries of ONE party kind are spoken together ('Ramesh credit 3300, Santosh 5000'), set `action='batch'` and populate `batch_items`.\n"
+        "5. `unknown`: only if unintelligible or incomplete (set brief `error_message`).\n"
+        "For `party_variants`, put the exact spoken name/phone first plus up to 4 Indian phonetic spellings "
+        "(e.g. ['Subbaiah Limited', 'Subbayya Ltd'], ['Lakshmi Mill', 'Laxmi Mill'], ['Sri Sai Traders', 'Sree Sai Traders']).\n"
         "Never guess or invent values."
     )
     extracted = await generate_structured_from_audio(
