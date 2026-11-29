@@ -8,6 +8,7 @@ from src.core.config import settings
 from src.models.transaction import CustomerTransactionType, SupplierTransactionType
 from src.models.voice import (
     VoiceAction,
+    VoiceCandidateSelection,
     VoiceCustomerExtraction,
     VoiceCustomerTransactionData,
     VoiceExtraction,
@@ -103,6 +104,7 @@ async def test_customer_and_supplier_voice_extract_structured_output(
     assert c_resp.json() == {
         "action": "customer_transaction",
         "transaction": {"type": "credit_given", "amount": "200.00"},
+        "error_message": None,
     }
 
     with patch(
@@ -124,6 +126,7 @@ async def test_customer_and_supplier_voice_extract_structured_output(
     assert s_resp.json() == {
         "action": "supplier_transaction",
         "transaction": {"type": "credit_received", "amount": "2000.00"},
+        "error_message": None,
     }
 
 
@@ -161,7 +164,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
         "src.services.voice_service._generate_structured_sync",
         return_value=VoiceExtraction(
             action=VoiceAction.CUSTOMER_TRANSACTION,
-            party_query="Temple Ramesh",
+            party_variants=["Temple Ramesh"],
             customer_transaction=VoiceCustomerTransactionData(
                 type=CustomerTransactionType.PAYMENT_RECEIVED,
                 amount=Decimal("100.00"),
@@ -176,6 +179,8 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
     assert matched_resp.status_code == 200
     matched_data = matched_resp.json()
     assert matched_data["action"] == "customer_transaction"
+    assert matched_data["party_query"] == "Temple Ramesh"
+    assert "party_variants" not in matched_data
     assert matched_data["customer_transaction"] == {
         "type": "payment_received",
         "amount": "100.00",
@@ -189,7 +194,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
         "src.services.voice_service._generate_structured_sync",
         return_value=VoiceExtraction(
             action=VoiceAction.CUSTOMER_TRANSACTION,
-            party_query="Ramesh",
+            party_variants=["Ramesh"],
             customer_transaction=VoiceCustomerTransactionData(
                 type=CustomerTransactionType.CREDIT_GIVEN,
                 amount=Decimal("200.00"),
@@ -214,7 +219,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
         "src.services.voice_service._generate_structured_sync",
         return_value=VoiceExtraction(
             action=VoiceAction.SUPPLIER_TRANSACTION,
-            party_query="rice supplier",
+            party_variants=["rice supplier"],
             supplier_transaction=VoiceSupplierTransactionData(
                 type=SupplierTransactionType.CREDIT_RECEIVED,
                 amount=Decimal("2000.00"),
@@ -229,6 +234,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
     assert sup_resp.status_code == 200
     sup_data = sup_resp.json()
     assert sup_data["action"] == "supplier_transaction"
+    assert sup_data["party_query"] == "rice supplier"
     assert sup_data["supplier_transaction"] == {
         "type": "credit_received",
         "amount": "2000.00",
@@ -236,3 +242,197 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
     assert sup_data["supplier_resolution"]["status"] == "matched"
     assert sup_data["supplier_resolution"]["supplier"]["id"] == s1["id"]
     assert sup_data["customer_resolution"] is None
+
+
+async def test_voice_pattern_a_variants_and_ai_candidate_selection(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sub1 = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Subbayya Ltd"},
+        )
+    ).json()
+    sub2 = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Subbayya Stores"},
+        )
+    ).json()
+    await client.post(
+        "/v1/suppliers",
+        headers=auth_headers,
+        json={"name": "Kiran Hardware"},
+    )
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    # 1. Pattern A variants hit >= 85% directly without invoking Stage 2 selector
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.SUPPLIER_TRANSACTION,
+                party_variants=["Subbaiah Limited", "Subbayya Ltd", "Subbaiah Ltd"],
+                supplier_transaction=VoiceSupplierTransactionData(
+                    type=SupplierTransactionType.CREDIT_RECEIVED,
+                    amount=Decimal("4000.00"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.voice_service._select_party_candidates_sync",
+        ) as mock_selector,
+    ):
+        resp_variant = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp_variant.status_code == 200
+    assert mock_selector.call_count == 0
+    assert resp_variant.json()["party_query"] == "Subbaiah Limited"
+    assert resp_variant.json()["supplier_resolution"]["status"] == "matched"
+    assert resp_variant.json()["supplier_resolution"]["supplier"]["id"] == sub1["id"]
+
+    # 2. Best score < 85% without matching variant sends candidates to Gemini: picks 1 -> matched
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.SUPPLIER_TRANSACTION,
+                party_variants=["Subbaiah Limited"],
+                supplier_transaction=VoiceSupplierTransactionData(
+                    type=SupplierTransactionType.CREDIT_RECEIVED,
+                    amount=Decimal("4000.00"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.voice_service._select_party_candidates_sync",
+            return_value=VoiceCandidateSelection(selected_ids=["1"]),
+        ) as mock_selector,
+    ):
+        resp_ai_one = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp_ai_one.status_code == 200
+    assert mock_selector.call_count == 1
+    assert resp_ai_one.json()["supplier_resolution"]["status"] == "matched"
+    assert resp_ai_one.json()["supplier_resolution"]["matched_by"] == "ai"
+    assert resp_ai_one.json()["supplier_resolution"]["supplier"]["id"] == sub1["id"]
+
+    # 3. < 85% where Gemini picks multiple IDs -> ambiguous with those candidates
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.SUPPLIER_TRANSACTION,
+                party_variants=["Subbaiah Limited"],
+                supplier_transaction=VoiceSupplierTransactionData(
+                    type=SupplierTransactionType.CREDIT_RECEIVED,
+                    amount=Decimal("4000.00"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.voice_service._select_party_candidates_sync",
+            return_value=VoiceCandidateSelection(selected_ids=["1", "2"]),
+        ),
+    ):
+        resp_ai_multi = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp_ai_multi.status_code == 200
+    res_multi = resp_ai_multi.json()["supplier_resolution"]
+    assert res_multi["status"] == "ambiguous"
+    assert res_multi["matched_by"] == "ai"
+    assert [c["id"] for c in res_multi["candidates"]] == [sub1["id"], sub2["id"]]
+
+    # 4. < 85% where Gemini picks none -> not_found
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.SUPPLIER_TRANSACTION,
+                party_variants=["Subbaiah Limited"],
+                supplier_transaction=VoiceSupplierTransactionData(
+                    type=SupplierTransactionType.CREDIT_RECEIVED,
+                    amount=Decimal("4000.00"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.voice_service._select_party_candidates_sync",
+            return_value=VoiceCandidateSelection(selected_ids=[]),
+        ),
+    ):
+        resp_ai_none = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp_ai_none.status_code == 200
+    assert resp_ai_none.json()["supplier_resolution"]["status"] == "not_found"
+
+    # 5. Multiple >= 85% hits bypass Gemini and return only the >= 85% candidates (even if < 5)
+    with (
+        patch(
+            "src.services.voice_service._generate_structured_sync",
+            return_value=VoiceExtraction(
+                action=VoiceAction.SUPPLIER_TRANSACTION,
+                party_variants=["Subbayya"],
+                supplier_transaction=VoiceSupplierTransactionData(
+                    type=SupplierTransactionType.PAYMENT_MADE,
+                    amount=Decimal("500.00"),
+                ),
+            ),
+        ),
+        patch(
+            "src.services.voice_service._select_party_candidates_sync",
+        ) as mock_selector,
+    ):
+        resp_strong_multi = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp_strong_multi.status_code == 200
+    assert mock_selector.call_count == 0
+    strong_res = resp_strong_multi.json()["supplier_resolution"]
+    assert strong_res["status"] == "ambiguous"
+    assert {c["id"] for c in strong_res["candidates"]} == {sub1["id"], sub2["id"]}
+
+    # 6. Unknown / unintelligible voice defaults to unknown with clear error_message
+    assert VoiceExtraction().action == VoiceAction.UNKNOWN
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.UNKNOWN,
+            party_variants=["Something"],
+            error_message="Please clearly say customer or supplier, name, and amount.",
+        ),
+    ):
+        unknown_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert unknown_resp.status_code == 200
+    unknown_data = unknown_resp.json()
+    assert unknown_data["action"] == "unknown"
+    assert unknown_data["party_query"] is None
+    assert unknown_data["customer_resolution"] is None
+    assert unknown_data["supplier_resolution"] is None
+    assert (
+        unknown_data["error_message"]
+        == "Please clearly say customer or supplier, name, and amount."
+    )

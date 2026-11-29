@@ -189,3 +189,48 @@ async def test_deterministic_entity_resolution_and_alias_learning(
         assert by_typo["status"] == "matched"
         assert by_typo["customer"]["id"] == c2["id"]
         assert by_typo["matched_by"] == "fuzzy"
+
+    # 6. First-name phonetic spelling variant against full name ("Santosh" -> "Santhosh Datturi")
+    c3 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Santhosh Datturi"},
+        )
+    ).json()
+    by_phonetic = (
+        await client.post(
+            "/v1/customers/resolve",
+            headers=auth_headers,
+            json={"query": "Santosh"},
+        )
+    ).json()
+    assert by_phonetic["status"] == "matched"
+    assert by_phonetic["customer"]["id"] == c3["id"]
+    assert by_phonetic["matched_by"] == "fuzzy"
+
+    # 7. Manual list search fallback ("?q=Santosh" -> "Santhosh Datturi")
+    search_resp = await client.get(
+        "/v1/customers",
+        headers=auth_headers,
+        params={"q": "Santosh"},
+    )
+    assert search_resp.status_code == 200
+    assert [c["id"] for c in search_resp.json()] == [c3["id"]]
+
+    # 8. Fuzzy ambiguity caps returned candidates to top 5
+    for idx in range(1, 7):
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": f"Mahesh Babu {idx}"},
+        )
+    capped = (
+        await client.post(
+            "/v1/customers/resolve",
+            headers=auth_headers,
+            json={"query": "Maheshh"},
+        )
+    ).json()
+    assert capped["status"] == "ambiguous"
+    assert len(capped["candidates"]) == 5

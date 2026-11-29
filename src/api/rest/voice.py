@@ -7,11 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_current_user_id
 from src.core.errors import ValidationFailed
 from src.infrastructure.database import get_db_session
-from src.models.customer import CustomerResolutionResult
-from src.models.ledger_party import EntityResolutionStatus
-from src.models.supplier import SupplierResolutionResult
 from src.models.voice import (
-    VoiceAction,
     VoiceCustomerExtraction,
     VoiceResponse,
     VoiceSupplierExtraction,
@@ -39,40 +35,11 @@ async def extract_voice(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> VoiceResponse:
     audio_bytes, mime_type = await _read_audio_upload(audio)
-    extracted = await voice_service.extract_voice(
+    return await voice_service.extract_voice(
+        db=db,
+        user_id=current_user_id,
         audio_bytes=audio_bytes,
         mime_type=mime_type,
-    )
-
-    customer_resolution: CustomerResolutionResult | None = None
-    supplier_resolution: SupplierResolutionResult | None = None
-
-    if extracted.action == VoiceAction.CUSTOMER_TRANSACTION:
-        if extracted.party_query is not None:
-            customer_resolution = await customer_service.resolve_customer(
-                db, current_user_id, extracted.party_query
-            )
-        else:
-            customer_resolution = CustomerResolutionResult(
-                status=EntityResolutionStatus.NOT_FOUND
-            )
-    elif extracted.action == VoiceAction.SUPPLIER_TRANSACTION:
-        if extracted.party_query is not None:
-            supplier_resolution = await supplier_service.resolve_supplier(
-                db, current_user_id, extracted.party_query
-            )
-        else:
-            supplier_resolution = SupplierResolutionResult(
-                status=EntityResolutionStatus.NOT_FOUND
-            )
-
-    return VoiceResponse(
-        action=extracted.action,
-        party_query=extracted.party_query,
-        customer_transaction=extracted.customer_transaction,
-        supplier_transaction=extracted.supplier_transaction,
-        customer_resolution=customer_resolution,
-        supplier_resolution=supplier_resolution,
     )
 
 

@@ -1,8 +1,10 @@
-import difflib
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from rapidfuzz import fuzz
 from sqlalchemy import String, cast, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -14,12 +16,79 @@ from src.models.supplier import Supplier
 from src.services import storage_service
 
 
+@dataclass(frozen=True, slots=True)
+class ScoredParty[TParty: Customer | Supplier]:
+    party: TParty
+    score: float
+    matched_by: str
+
+
 def _normalize_text(value: str) -> str:
     return " ".join(value.strip().lower().split())
 
 
 def _digits_only(value: str) -> str:
     return re.sub(r"\D", "", value)
+
+
+def _fuzzy_score(normalized_query: str, name: str, aliases: list[str]) -> float:
+    """Return the best RapidFuzz similarity score (0-100) across name and aliases."""
+    haystacks = [_normalize_text(name), *(_normalize_text(a) for a in aliases)]
+    best = 0.0
+    use_partial = len(normalized_query) >= 4
+    for h in haystacks:
+        if not h:
+            continue
+        score = fuzz.WRatio(normalized_query, h)
+        if use_partial:
+            score = max(score, fuzz.partial_ratio(normalized_query, h))
+        best = max(best, score)
+    return best
+
+
+def _best_fuzzy_score(queries: Sequence[str], name: str, aliases: list[str]) -> float:
+    return max((_fuzzy_score(q, name, aliases) for q in queries), default=0.0)
+
+
+async def _fuzzy_rank_parties[TParty: Customer | Supplier](
+    db: AsyncSession,
+    model: type[TParty],
+    user_id: str,
+    queries: Sequence[str],
+    *,
+    include_archived: bool = False,
+    min_score: float = 78.0,
+    limit: int = 5,
+) -> list[tuple[float, TParty]]:
+    """Score (id, name, aliases) in memory with RapidFuzz and fetch the top matching rows."""
+    proj_stmt = select(col(model.id), col(model.name), col(model.aliases)).where(
+        col(model.user_id) == user_id
+    )
+    if not include_archived:
+        proj_stmt = proj_stmt.where(col(model.is_archived).is_(False))
+
+    proj_result = await db.execute(proj_stmt)
+    scored_ids: list[tuple[float, UUID]] = []
+    for pid, name, aliases in proj_result.all():
+        score = _best_fuzzy_score(queries, name, aliases or [])
+        if score >= min_score:
+            scored_ids.append((score, pid))
+
+    if not scored_ids:
+        return []
+
+    scored_ids.sort(key=lambda item: item[0], reverse=True)
+    top_scored = scored_ids[:limit]
+    top_ids = [pid for _, pid in top_scored]
+
+    full_result = await db.execute(
+        select(model).where(
+            col(model.user_id) == user_id,
+            col(model.id).in_(top_ids),
+        )
+    )
+    by_id = {row.id: row for row in full_result.scalars().all()}
+    return [(score, by_id[pid]) for score, pid in top_scored if pid in by_id]
 
 
 def _clean_optional_str(value: str | None) -> str | None:
@@ -171,120 +240,120 @@ async def search_parties[TParty: Customer | Supplier](
 
     stmt = stmt.order_by(col(model.name).asc()).offset(offset).limit(limit)
     result = await db.execute(stmt)
-    return list(result.scalars().all())
+    rows = list(result.scalars().all())
+    if rows or query is None or not query.strip() or offset > 0:
+        return rows
+
+    ranked = await _fuzzy_rank_parties(
+        db,
+        model,
+        user_id,
+        [_normalize_text(query)],
+        include_archived=include_archived,
+        min_score=75.0,
+        limit=min(limit, 10),
+    )
+    return [party for _, party in ranked]
 
 
-def _score_candidates[TParty: Customer | Supplier](
+def _match_exact_or_tokens[TParty: Customer | Supplier](
     candidates: list[TParty],
-    normalized_query: str,
-) -> tuple[EntityResolutionStatus, TParty | None, list[TParty], str | None]:
-    query_digits = _digits_only(normalized_query)
-    if len(query_digits) >= 6:
-        phone_matches = [
+    queries: Sequence[str],
+) -> list[ScoredParty[TParty]]:
+    for normalized_query in queries:
+        query_digits = _digits_only(normalized_query)
+        if len(query_digits) >= 6:
+            phone_matches = [
+                c
+                for c in candidates
+                if c.phone is not None and _digits_only(c.phone) == query_digits
+            ]
+            if phone_matches:
+                return [
+                    ScoredParty(party=c, score=100.0, matched_by="phone")
+                    for c in phone_matches[:5]
+                ]
+
+        exact_name_matches = [
+            c for c in candidates if _normalize_text(c.name) == normalized_query
+        ]
+        if exact_name_matches:
+            return [
+                ScoredParty(party=c, score=100.0, matched_by="exact_name")
+                for c in exact_name_matches[:5]
+            ]
+
+        exact_alias_matches = [
             c
             for c in candidates
-            if c.phone is not None and _digits_only(c.phone) == query_digits
+            if any(_normalize_text(alias) == normalized_query for alias in c.aliases)
         ]
-        if len(phone_matches) == 1:
-            return EntityResolutionStatus.MATCHED, phone_matches[0], [], "phone"
-        if len(phone_matches) > 1:
-            return EntityResolutionStatus.AMBIGUOUS, None, phone_matches, "phone"
+        if exact_alias_matches:
+            return [
+                ScoredParty(party=c, score=100.0, matched_by="alias")
+                for c in exact_alias_matches[:5]
+            ]
 
-    exact_name_matches = [
-        c for c in candidates if _normalize_text(c.name) == normalized_query
-    ]
-    if len(exact_name_matches) == 1:
-        return (
-            EntityResolutionStatus.MATCHED,
-            exact_name_matches[0],
-            [],
-            "exact_name",
-        )
-    if len(exact_name_matches) > 1:
-        return (
-            EntityResolutionStatus.AMBIGUOUS,
-            None,
-            exact_name_matches,
-            "exact_name",
-        )
+        tokens = [tok for tok in normalized_query.split() if len(tok) >= 2]
+        if tokens:
+            token_matches: list[TParty] = []
+            for c in candidates:
+                searchable = " ".join(
+                    [
+                        _normalize_text(c.name),
+                        *(_normalize_text(a) for a in c.aliases),
+                    ]
+                )
+                if all(tok in searchable for tok in tokens):
+                    token_matches.append(c)
 
-    exact_alias_matches = [
-        c
-        for c in candidates
-        if any(_normalize_text(alias) == normalized_query for alias in c.aliases)
-    ]
-    if len(exact_alias_matches) == 1:
-        return EntityResolutionStatus.MATCHED, exact_alias_matches[0], [], "alias"
-    if len(exact_alias_matches) > 1:
-        return EntityResolutionStatus.AMBIGUOUS, None, exact_alias_matches, "alias"
-
-    tokens = [tok for tok in normalized_query.split() if len(tok) >= 2]
-    if tokens:
-        token_matches: list[TParty] = []
-        for c in candidates:
-            searchable = " ".join(
-                [
-                    _normalize_text(c.name),
-                    *(_normalize_text(a) for a in c.aliases),
+            if len(token_matches) == 1:
+                return [
+                    ScoredParty(
+                        party=token_matches[0], score=100.0, matched_by="tokens"
+                    )
                 ]
-            )
-            if all(tok in searchable for tok in tokens):
-                token_matches.append(c)
 
-        if len(token_matches) == 1:
-            return EntityResolutionStatus.MATCHED, token_matches[0], [], "tokens"
-        if len(token_matches) > 1:
-            return EntityResolutionStatus.AMBIGUOUS, None, token_matches, "tokens"
-
-    if len(candidates) == 1:
-        return EntityResolutionStatus.MATCHED, candidates[0], [], "substring"
-
-    scored: list[tuple[float, TParty]] = []
-    for c in candidates:
-        haystacks = [_normalize_text(c.name), *(_normalize_text(a) for a in c.aliases)]
-        best = max(
-            difflib.SequenceMatcher(None, normalized_query, h).ratio()
-            for h in haystacks
-        )
-        scored.append((best, c))
-    scored.sort(key=lambda item: item[0], reverse=True)
-    if (
-        scored
-        and scored[0][0] >= 0.78
-        and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.12)
-    ):
-        return EntityResolutionStatus.MATCHED, scored[0][1], [], "fuzzy"
-
-    return EntityResolutionStatus.AMBIGUOUS, None, candidates, "substring"
+    return []
 
 
-async def resolve_party[TParty: Customer | Supplier](
+async def rank_party_candidates[TParty: Customer | Supplier](
     db: AsyncSession,
     model: type[TParty],
     user_id: str,
-    query: str,
-) -> tuple[EntityResolutionStatus, TParty | None, list[TParty], str | None]:
-    """
-    Deterministically resolve a spoken/text customer or supplier reference.
-    Returns (status, matched_party, candidates, matched_by).
-    """
-    normalized_query = _normalize_text(query)
-    if not normalized_query:
-        return EntityResolutionStatus.NOT_FOUND, None, [], None
+    raw_queries: Sequence[str],
+    *,
+    min_score: float = 45.0,
+    limit: int = 10,
+) -> list[ScoredParty[TParty]]:
+    """Query DB and score active parties with RapidFuzz across all queries/variants."""
+    queries: list[str] = []
+    seen_q: set[str] = set()
+    for raw in raw_queries:
+        norm = _normalize_text(raw)
+        if norm and norm not in seen_q:
+            seen_q.add(norm)
+            queries.append(norm)
 
-    tokens = [tok for tok in normalized_query.split() if len(tok) >= 2] or [
-        normalized_query
-    ]
+    if not queries:
+        return []
+
     token_filters = []
-    for tok in tokens:
-        pattern = f"%{tok}%"
-        token_filters.append(
-            or_(
-                col(model.name).ilike(pattern),
-                col(model.phone).ilike(pattern),
-                cast(col(model.aliases), String).ilike(pattern),
+    seen_tokens: set[str] = set()
+    for q in queries:
+        q_tokens = [tok for tok in q.split() if len(tok) >= 2] or [q]
+        for tok in q_tokens:
+            if tok in seen_tokens:
+                continue
+            seen_tokens.add(tok)
+            pattern = f"%{tok}%"
+            token_filters.append(
+                or_(
+                    col(model.name).ilike(pattern),
+                    col(model.phone).ilike(pattern),
+                    cast(col(model.aliases), String).ilike(pattern),
+                )
             )
-        )
 
     stmt = (
         select(model)
@@ -294,42 +363,75 @@ async def resolve_party[TParty: Customer | Supplier](
             or_(*token_filters),
         )
         .order_by(col(model.name).asc())
-        .limit(25)
+        .limit(50)
     )
-    candidates = list((await db.execute(stmt)).scalars().all())
+    sql_candidates = list((await db.execute(stmt)).scalars().all())
+    if sql_candidates:
+        exact_hits = _match_exact_or_tokens(sql_candidates, queries)
+        if exact_hits:
+            return exact_hits
 
-    if candidates:
-        return _score_candidates(candidates, normalized_query)
-
-    proj_result = await db.execute(
-        select(col(model.id), col(model.name), col(model.aliases)).where(
-            col(model.user_id) == user_id,
-            col(model.is_archived).is_(False),
-        )
+    ranked = await _fuzzy_rank_parties(
+        db,
+        model,
+        user_id,
+        queries,
+        min_score=min_score,
+        limit=limit,
     )
-    fuzzy_ids: list[UUID] = []
-    for pid, name, aliases in proj_result.all():
-        haystacks = [
-            _normalize_text(name),
-            *(_normalize_text(a) for a in (aliases or [])),
-        ]
-        best_ratio = max(
-            difflib.SequenceMatcher(None, normalized_query, h).ratio()
-            for h in haystacks
-        )
-        if best_ratio >= 0.72:
-            fuzzy_ids.append(pid)
+    return [
+        ScoredParty(party=party, score=score, matched_by="fuzzy")
+        for score, party in ranked
+    ]
 
-    if not fuzzy_ids:
+
+async def resolve_party[TParty: Customer | Supplier](
+    db: AsyncSession,
+    model: type[TParty],
+    user_id: str,
+    query: str,
+) -> tuple[EntityResolutionStatus, TParty | None, list[TParty], str | None]:
+    """
+    Deterministically resolve a customer or supplier reference using DB + RapidFuzz.
+    Returns (status, matched_party, candidates, matched_by).
+    """
+    scored = await rank_party_candidates(
+        db,
+        model,
+        user_id,
+        [query],
+        min_score=78.0,
+        limit=5,
+    )
+    if not scored:
         return EntityResolutionStatus.NOT_FOUND, None, [], None
 
-    full_result = await db.execute(
-        select(model).where(
-            col(model.user_id) == user_id,
-            col(model.id).in_(fuzzy_ids),
+    strong = [item for item in scored if item.score >= 85.0]
+    if len(strong) == 1:
+        return (
+            EntityResolutionStatus.MATCHED,
+            strong[0].party,
+            [],
+            strong[0].matched_by,
         )
+    if len(strong) > 1:
+        return (
+            EntityResolutionStatus.AMBIGUOUS,
+            None,
+            [item.party for item in strong[:5]],
+            strong[0].matched_by,
+        )
+
+    if len(scored) == 1:
+        return (
+            EntityResolutionStatus.MATCHED,
+            scored[0].party,
+            [],
+            scored[0].matched_by,
+        )
+    return (
+        EntityResolutionStatus.AMBIGUOUS,
+        None,
+        [item.party for item in scored[:5]],
+        scored[0].matched_by,
     )
-    fuzzy_matches = list(full_result.scalars().all())
-    if len(fuzzy_matches) == 1:
-        return EntityResolutionStatus.MATCHED, fuzzy_matches[0], [], "fuzzy"
-    return EntityResolutionStatus.AMBIGUOUS, None, fuzzy_matches, "fuzzy"
