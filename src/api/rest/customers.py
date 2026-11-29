@@ -8,13 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.dependencies import get_current_user_id
 from src.infrastructure.database import get_db_session
 from src.models.customer import (
-    CustomerAliasCreate,
     CustomerCreate,
     CustomerRead,
+    CustomerResolutionResult,
     CustomerUpdate,
-    EntityResolutionRequest,
-    EntityResolutionResult,
 )
+from src.models.ledger_party import EntityResolutionRequest, PartyAliasCreate
 from src.services import auth_service, customer_service
 
 router = APIRouter(prefix="/customers", tags=["Customers"])
@@ -56,7 +55,7 @@ async def resolve_customer(
     payload: EntityResolutionRequest,
     current_user_id: Annotated[str, Depends(get_current_user_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-) -> EntityResolutionResult:
+) -> CustomerResolutionResult:
     return await customer_service.resolve_customer(
         db,
         current_user_id,
@@ -92,7 +91,7 @@ async def update_customer(
 @router.post("/{customer_id}/aliases")
 async def add_customer_alias(
     customer_id: UUID,
-    payload: CustomerAliasCreate,
+    payload: PartyAliasCreate,
     current_user_id: Annotated[str, Depends(get_current_user_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> CustomerRead:

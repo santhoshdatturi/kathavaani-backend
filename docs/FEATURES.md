@@ -32,9 +32,9 @@ Implementation order: **Voice-First Vertical Slice**, built **one feature at a t
 
 ## Later Features (Implement After Core Vertical Slice)
 
-- [ ] **5. Supplier Records & Credit Balances**
-  - `Supplier` and `SupplierTransaction` models (kept strictly separate from customer dues).
-  - Support commands like "I owe the rice supplier 2,000 rupees" and supplier payment/balance queries.
+- [x] **5. Supplier Records & Credit Balances**
+  - Symmetric `Supplier` (`suppliers`) and `SupplierTransaction` (`supplier_transactions`) models alongside `Customer` and `CustomerTransaction` (`customer_transactions`), kept strictly separate from customer dues.
+  - Shared `PartyBase` / `party_service` and `transaction_service` helpers; endpoints at `/v1/suppliers`, `/v1/supplier-transactions`, and `/v1/voice/suppliers/{supplier_id}` (plus Home `/v1/voice` supplier routing).
 
 - [ ] **6. Immutable Ledger Corrections & Audit History**
   - Allow inspecting saved transactions and their original voice recordings (presigned S3 URLs).

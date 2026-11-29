@@ -4,32 +4,24 @@ from decimal import Decimal
 
 from google import genai
 from google.genai import types as genai_types
-from pydantic import BaseModel
+from sqlmodel import SQLModel
 
 from src.core.config import settings
 from src.core.errors import DependencyUnavailable, ErrorCode, ExternalServiceFailed
 from src.models.voice import (
+    VoiceAction,
     VoiceCustomerExtraction,
+    VoiceCustomerTransactionData,
     VoiceExtraction,
-    VoiceTransactionData,
+    VoiceSupplierExtraction,
+    VoiceSupplierTransactionData,
 )
 
 logger = logging.getLogger(__name__)
 
-_TRANSACTION_RULE = (
+_LANGUAGE_NOTE = (
     "The shopkeeper may speak in Telugu, Hindi, Tamil, Kannada, Malayalam, Bengali, "
-    "Marathi, Gujarati, Punjabi, Odia, Assamese, Urdu, English, or mixed-language speech.\n"
-    "Determine:\n"
-    "- action: 'transaction' if the shopkeeper is recording a credit or payment; "
-    "'unknown' if the audio is unrelated or completely unintelligible.\n"
-    "- transaction (when action is 'transaction'):\n"
-    "  - type: 'credit_given' when adding credit/dues to the customer's account "
-    "(e.g. 'add 200', '200 add cheyyi', '200 likh do', '200 udhar'); "
-    "'payment_received' when the customer paid money "
-    "(e.g. 'paid 100', '100 ichadu', '100 diya', 'received 100'). Return null if unclear.\n"
-    "  - amount: the positive numeric rupee amount as a decimal number (e.g. 200 or 12.50). "
-    "Return null if no clear positive amount is spoken.\n"
-    "Never guess or invent an amount or transaction type when the audio is unclear."
+    "Marathi, Gujarati, Punjabi, Odia, Assamese, Urdu, English, or mixed-language speech."
 )
 
 
@@ -45,7 +37,7 @@ def _ensure_gemini_configured() -> str:
     return settings.GEMINI_API_KEY
 
 
-def _generate_structured_sync[TModel: BaseModel](
+def _generate_structured_sync[TModel: SQLModel](
     *,
     api_key: str,
     audio_bytes: bytes,
@@ -76,7 +68,7 @@ def _generate_structured_sync[TModel: BaseModel](
     return response_schema.model_validate_json(raw_text)
 
 
-async def generate_structured_from_audio[TModel: BaseModel](
+async def generate_structured_from_audio[TModel: SQLModel](
     *,
     audio_bytes: bytes,
     mime_type: str,
@@ -104,7 +96,9 @@ async def generate_structured_from_audio[TModel: BaseModel](
         ) from exc
 
 
-def _sanitize_transaction(tx: VoiceTransactionData | None) -> None:
+def _sanitize_tx(
+    tx: VoiceCustomerTransactionData | VoiceSupplierTransactionData | None,
+) -> None:
     if tx is not None and tx.amount is not None and tx.amount <= Decimal("0"):
         tx.amount = None
 
@@ -115,10 +109,19 @@ async def extract_customer_voice(
     mime_type: str,
     customer_name: str,
 ) -> VoiceCustomerExtraction:
-    """Extracts structured voice action and payload for a known customer."""
+    """Extracts structured customer transaction data for a known customer."""
     prompt = (
         f"You are interpreting a kirana shopkeeper's voice command for customer '{customer_name}'.\n"
-        f"{_TRANSACTION_RULE}"
+        f"{_LANGUAGE_NOTE}\n"
+        "Determine:\n"
+        "- action: 'customer_transaction' if recording credit or payment; 'unknown' if unintelligible.\n"
+        "- transaction (when action is 'customer_transaction'):\n"
+        "  - type: 'credit_given' when adding credit/dues to the customer's account "
+        "(e.g. 'add 200', '200 add cheyyi', '200 likh do', '200 udhar'); "
+        "'payment_received' when the customer paid money "
+        "(e.g. 'paid 100', '100 ichadu', '100 diya', 'received 100'). Return null if unclear.\n"
+        "  - amount: positive numeric rupee amount (e.g. 200 or 12.50), or null if unclear.\n"
+        "Never guess or invent values."
     )
     result = await generate_structured_from_audio(
         audio_bytes=audio_bytes,
@@ -126,7 +129,37 @@ async def extract_customer_voice(
         prompt=prompt,
         response_schema=VoiceCustomerExtraction,
     )
-    _sanitize_transaction(result.transaction)
+    _sanitize_tx(result.transaction)
+    return result
+
+
+async def extract_supplier_voice(
+    *,
+    audio_bytes: bytes,
+    mime_type: str,
+    supplier_name: str,
+) -> VoiceSupplierExtraction:
+    """Extracts structured supplier transaction data for a known supplier."""
+    prompt = (
+        f"You are interpreting a kirana shopkeeper's voice command for supplier '{supplier_name}'.\n"
+        f"{_LANGUAGE_NOTE}\n"
+        "Determine:\n"
+        "- action: 'supplier_transaction' if recording supplier credit or payment; 'unknown' if unintelligible.\n"
+        "- transaction (when action is 'supplier_transaction'):\n"
+        "  - type: 'credit_received' when the shopkeeper owes the supplier for goods/stock "
+        "(e.g. 'I owe 2000', 'add 2000 credit', '2000 baki hai'); "
+        "'payment_made' when the shopkeeper paid the supplier "
+        "(e.g. 'paid 1000', 'gave 500'). Return null if unclear.\n"
+        "  - amount: positive numeric rupee amount (e.g. 2000 or 150.50), or null if unclear.\n"
+        "Never guess or invent values."
+    )
+    result = await generate_structured_from_audio(
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        prompt=prompt,
+        response_schema=VoiceSupplierExtraction,
+    )
+    _sanitize_tx(result.transaction)
     return result
 
 
@@ -135,14 +168,26 @@ async def extract_voice(
     audio_bytes: bytes,
     mime_type: str,
 ) -> VoiceExtraction:
-    """Extracts structured voice action, customer reference, and payload."""
+    """Extracts customer or supplier voice command."""
     prompt = (
         "You are interpreting a kirana shopkeeper's voice command.\n"
+        f"{_LANGUAGE_NOTE}\n"
         "Determine:\n"
-        "- customer_query: the customer's name, nickname/alias, or phone number as spoken "
-        "(e.g. 'Ramesh', 'Temple Ramesh', 'Ramesh Kumar', '9876543210'). "
-        "Preserve the exact name/alias without translating it. Return null if no customer is mentioned.\n"
-        f"{_TRANSACTION_RULE}"
+        "- action:\n"
+        "  - 'supplier_transaction' when the shopkeeper clearly mentions a supplier/wholesaler/vendor "
+        "or says they owe someone for stock (e.g. 'I owe the rice supplier 2000 rupees', 'paid milk supplier 500').\n"
+        "  - 'customer_transaction' when recording a customer's credit or payment "
+        "(e.g. 'Ramesh account lo 200 add cheyyi', 'Ramesh paid 100').\n"
+        "  - 'unknown' if unintelligible.\n"
+        "- party_query: the spoken customer or supplier name, alias, or phone number "
+        "(e.g. 'Ramesh', 'Temple Ramesh', 'rice supplier'). Preserve the exact name without translating. Return null if none.\n"
+        "- customer_transaction (populate ONLY when action is 'customer_transaction', else null):\n"
+        "  - type: 'credit_given' or 'payment_received' (null if unclear)\n"
+        "  - amount: positive rupee decimal (null if unclear)\n"
+        "- supplier_transaction (populate ONLY when action is 'supplier_transaction', else null):\n"
+        "  - type: 'credit_received' (shopkeeper owes supplier) or 'payment_made' (shopkeeper paid supplier) (null if unclear)\n"
+        "  - amount: positive rupee decimal (null if unclear)\n"
+        "Never guess or invent values."
     )
     result = await generate_structured_from_audio(
         audio_bytes=audio_bytes,
@@ -150,8 +195,13 @@ async def extract_voice(
         prompt=prompt,
         response_schema=VoiceExtraction,
     )
-    _sanitize_transaction(result.transaction)
-    if result.customer_query is not None:
-        cleaned = " ".join(result.customer_query.strip().split())
-        result.customer_query = cleaned or None
+    _sanitize_tx(result.customer_transaction)
+    _sanitize_tx(result.supplier_transaction)
+    if result.action == VoiceAction.CUSTOMER_TRANSACTION:
+        result.supplier_transaction = None
+    elif result.action == VoiceAction.SUPPLIER_TRANSACTION:
+        result.customer_transaction = None
+    if result.party_query is not None:
+        cleaned = " ".join(result.party_query.strip().split())
+        result.party_query = cleaned or None
     return result
