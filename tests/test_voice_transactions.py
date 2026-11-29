@@ -569,3 +569,96 @@ async def test_voice_party_creation_and_form_fill(
     assert noop_resp.status_code == 200
     assert noop_resp.json()["action"] == "unknown"
     assert noop_resp.json()["party_details"] is None
+
+
+async def test_voice_search_across_customers_and_suppliers(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cust = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Lakshmi Traders"},
+        )
+    ).json()
+    sup = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Lakshmi Rice Mill"},
+        )
+    ).json()
+    only_sup = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Subbayya Ltd"},
+        )
+    ).json()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    # 1. search_party with a unique match across both tables returns matched on the matching entity only
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.SEARCH_PARTY,
+            party_variants=["Subbayya Ltd"],
+        ),
+    ):
+        single_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert single_resp.status_code == 200
+    single_data = single_resp.json()
+    assert single_data["action"] == "search_party"
+    assert single_data["customer_resolution"]["status"] == "not_found"
+    assert single_data["supplier_resolution"]["status"] == "matched"
+    assert single_data["supplier_resolution"]["supplier"]["id"] == only_sup["id"]
+
+    # 2. search_party matching both a customer and a supplier returns ambiguous candidates in both
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.SEARCH_PARTY,
+            party_variants=["Lakshmi"],
+        ),
+    ):
+        mixed_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert mixed_resp.status_code == 200
+    mixed_data = mixed_resp.json()
+    assert mixed_data["customer_resolution"]["status"] == "ambiguous"
+    assert [c["id"] for c in mixed_data["customer_resolution"]["candidates"]] == [
+        cust["id"]
+    ]
+    assert mixed_data["supplier_resolution"]["status"] == "ambiguous"
+    assert [s["id"] for s in mixed_data["supplier_resolution"]["candidates"]] == [
+        sup["id"]
+    ]
+
+    # 3. search_customer scopes results strictly to customers
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.SEARCH_CUSTOMER,
+            party_variants=["Lakshmi"],
+        ),
+    ):
+        cust_only_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert cust_only_resp.status_code == 200
+    cust_only_data = cust_only_resp.json()
+    assert cust_only_data["customer_resolution"]["status"] == "matched"
+    assert cust_only_data["customer_resolution"]["customer"]["id"] == cust["id"]
+    assert cust_only_data["supplier_resolution"] is None

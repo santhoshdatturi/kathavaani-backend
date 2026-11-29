@@ -31,8 +31,12 @@ from src.services import party_service
 logger = logging.getLogger(__name__)
 
 _LANGUAGE_NOTE = (
-    "The shopkeeper may speak in Telugu, Hindi, Tamil, Kannada, Malayalam, Bengali, "
-    "Marathi, Gujarati, Punjabi, Odia, Assamese, Urdu, English, or mixed-language speech."
+    "Language context: the shopkeeper may speak in ANY language—including Telugu, Hindi, Tamil, "
+    "Kannada, Malayalam, Bengali, Marathi, Gujarati, Punjabi, Odia, Assamese, Urdu, English, "
+    "regional dialects, or mixed/code-switched speech (e.g., Tenglish, Hinglish, Tanglish, Kanglish)—"
+    "and may switch languages mid-sentence or between commands. "
+    "Interpret intent semantically across whatever language(s) are spoken; any language phrases shown "
+    "below are purely illustrative examples, never a closed list."
 )
 
 
@@ -425,53 +429,30 @@ async def _select_party_candidates_ai(
     return picked
 
 
-async def _resolve_party_for_voice[TParty: Customer | Supplier](
+async def _resolve_scored_candidates(
     *,
-    db: AsyncSession,
-    model: type[TParty],
-    user_id: str,
+    candidates: Sequence[tuple[PartyKind, Customer | Supplier, float, str]],
     party_role: str,
     party_variants: Sequence[str],
-) -> tuple[EntityResolutionStatus, TParty | None, list[TParty], str | None]:
-    if not party_variants:
-        return EntityResolutionStatus.NOT_FOUND, None, [], None
+) -> tuple[list[tuple[PartyKind, Customer | Supplier]], str | None]:
+    if not candidates:
+        return [], None
 
-    scored = await party_service.rank_party_candidates(
-        db,
-        model,
-        user_id,
-        party_variants,
-        min_score=45.0,
-        limit=10,
-    )
-    if not scored:
-        return EntityResolutionStatus.NOT_FOUND, None, [], None
+    strong = [item for item in candidates if item[2] >= 85.0]
+    if strong:
+        return [(k, p) for k, p, _, _ in strong[:5]], strong[0][3]
 
-    strong = [item for item in scored if item.score >= 85.0]
-    if len(strong) == 1:
-        return (
-            EntityResolutionStatus.MATCHED,
-            strong[0].party,
-            [],
-            strong[0].matched_by,
-        )
-    if len(strong) > 1:
-        return (
-            EntityResolutionStatus.AMBIGUOUS,
-            None,
-            [item.party for item in strong[:5]],
-            strong[0].matched_by,
-        )
-
+    top = list(candidates[:10])
     # Use short 1-based IDs ("1", "2", ...) so lite models don't drop/mangle long UUIDs.
-    by_short_id = {str(idx): item.party for idx, item in enumerate(scored, start=1)}
+    by_short_id = {str(idx): (k, p) for idx, (k, p, _, _) in enumerate(top, start=1)}
     candidate_payload: list[dict[str, object]] = [
         {
             "id": str(idx),
-            "name": item.party.name,
-            "aliases": item.party.aliases,
+            "type": kind.value,
+            "name": party.name,
+            "aliases": party.aliases,
         }
-        for idx, item in enumerate(scored, start=1)
+        for idx, (kind, party, _, _) in enumerate(top, start=1)
     ]
     selected_ids = await _select_party_candidates_ai(
         party_role=party_role,
@@ -479,11 +460,96 @@ async def _resolve_party_for_voice[TParty: Customer | Supplier](
         candidates=candidate_payload,
     )
     picked = [by_short_id[cid] for cid in selected_ids if cid in by_short_id]
-    if len(picked) == 1:
-        return EntityResolutionStatus.MATCHED, picked[0], [], "ai"
-    if len(picked) > 1:
-        return EntityResolutionStatus.AMBIGUOUS, None, picked[:5], "ai"
-    return EntityResolutionStatus.NOT_FOUND, None, [], None
+    return picked[:5], "ai" if picked else None
+
+
+async def _resolve_search_and_transactions(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    party_variants: Sequence[str],
+    include_customers: bool,
+    include_suppliers: bool,
+    party_role: str,
+) -> tuple[CustomerResolutionResult | None, SupplierResolutionResult | None]:
+    if not party_variants:
+        return (
+            CustomerResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
+            if include_customers
+            else None,
+            SupplierResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
+            if include_suppliers
+            else None,
+        )
+
+    combined: list[tuple[PartyKind, Customer | Supplier, float, str]] = []
+    if include_customers:
+        c_scored = await party_service.rank_party_candidates(
+            db, Customer, user_id, party_variants, min_score=45.0, limit=10
+        )
+        combined.extend(
+            (PartyKind.CUSTOMER, item.party, item.score, item.matched_by)
+            for item in c_scored
+        )
+    if include_suppliers:
+        s_scored = await party_service.rank_party_candidates(
+            db, Supplier, user_id, party_variants, min_score=45.0, limit=10
+        )
+        combined.extend(
+            (PartyKind.SUPPLIER, item.party, item.score, item.matched_by)
+            for item in s_scored
+        )
+
+    combined.sort(key=lambda item: item[2], reverse=True)
+    selected, matched_by = await _resolve_scored_candidates(
+        candidates=combined,
+        party_role=party_role,
+        party_variants=party_variants,
+    )
+
+    cust_matches = [
+        p for k, p in selected if k == PartyKind.CUSTOMER and isinstance(p, Customer)
+    ]
+    sup_matches = [
+        p for k, p in selected if k == PartyKind.SUPPLIER and isinstance(p, Supplier)
+    ]
+    total_selected = len(cust_matches) + len(sup_matches)
+
+    cust_res: CustomerResolutionResult | None = None
+    if include_customers:
+        if not cust_matches:
+            cust_res = CustomerResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
+        elif total_selected == 1:
+            cust_res = CustomerResolutionResult(
+                status=EntityResolutionStatus.MATCHED,
+                customer=CustomerRead.model_validate(cust_matches[0]),
+                matched_by=matched_by,
+            )
+        else:
+            cust_res = CustomerResolutionResult(
+                status=EntityResolutionStatus.AMBIGUOUS,
+                candidates=[CustomerRead.model_validate(c) for c in cust_matches],
+                matched_by=matched_by,
+            )
+
+    sup_res: SupplierResolutionResult | None = None
+    if include_suppliers:
+        if not sup_matches:
+            sup_res = SupplierResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
+        elif total_selected == 1:
+            sup_res = SupplierResolutionResult(
+                status=EntityResolutionStatus.MATCHED,
+                supplier=SupplierRead.model_validate(sup_matches[0]),
+                matched_by=matched_by,
+            )
+        else:
+            sup_res = SupplierResolutionResult(
+                status=EntityResolutionStatus.AMBIGUOUS,
+                candidates=[SupplierRead.model_validate(s) for s in sup_matches],
+                matched_by=matched_by,
+            )
+
+    return cust_res, sup_res
 
 
 async def extract_voice(
@@ -493,14 +559,28 @@ async def extract_voice(
     audio_bytes: bytes,
     mime_type: str,
 ) -> VoiceResponse:
-    """Extracts voice ledger transactions or party creation commands."""
+    """Extracts voice ledger transactions, party creation, or party search commands."""
     prompt = (
         "You are interpreting a kirana shopkeeper's voice command.\n"
         f"{_LANGUAGE_NOTE}\n"
         "Extract structured fields according to the response schema.\n"
-        "Only choose a transaction or creation action when the spoken command is clear; "
-        "do NOT default to customer_transaction—if the audio is unintelligible or unrelated, set action to 'unknown' "
+        "Only choose a transaction, creation, or search action when the spoken command is clear; "
+        "do NOT default to customer_transaction—if the audio is unintelligible or incomplete, set action to 'unknown' "
         "and fill error_message telling the user to say it clearly again.\n"
+        "CRITICAL — Question/Enquiry vs Recording Transaction (in ANY language or mixed speech):\n"
+        "- If the speaker is ASKING a question about a balance/amount/account (e.g. 'how much', 'what is', 'check', "
+        "'entha', 'kitna', 'evvalavu', 'eshtu', 'ethra', 'koto', 'kiti', 'ketlu', 'kinna', 'kete', 'kiman', 'baki') "
+        "with NO specific rupee amount being recorded, it is an ENQUIRY—NEVER return 'customer_transaction' or 'supplier_transaction'.\n"
+        "- For any search/open/enquiry, ALWAYS use action='search_party' (searches both customers & suppliers) UNLESS the speaker explicitly "
+        "used the word 'customer' (-> 'search_customer') or 'supplier'/'vendor'/'wholesaler' (-> 'search_supplier').\n"
+        "Examples for search, open, or enquiry:\n"
+        "- 'Laxmi rice mill ki nenu entha pay cheyyali' / 'How much do I pay Subbayya?' / 'Subbayya ki entha ivvali?' -> "
+        "action='search_party', party_variants=['Laxmi Rice Mill', 'Lakshmi Rice Mill', 'Laxmi Mill']\n"
+        "- 'Ramesh naku entha ivvali?' / 'Ramesh kitna dega?' / 'What is Ramesh balance?' / 'Open 9876543210' -> "
+        "action='search_party', party_variants=['Ramesh']\n"
+        "- 'Search customer Ramesh' / 'Open Ramesh customer page' -> action='search_customer', party_variants=['Ramesh']\n"
+        "- 'Find supplier Subbaiah Limited' / 'Check supplier Subbayya balance' -> "
+        "action='search_supplier', party_variants=['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']\n"
         "Examples for party creation:\n"
         "- 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> action='create_customer', "
         "party_details={name:'Ramesh Kumar', phone:'9876543210', aliases_text:'Temple Ramesh'}\n"
@@ -508,7 +588,7 @@ async def extract_voice(
         "party_details={name:'Subbayya Ltd', phone:'2390857023', aliases_text:null}\n"
         "- 'Add new party Suresh 9123456780' (no customer/supplier stated) -> action='create_party', "
         "party_details={name:'Suresh', phone:'9123456780', aliases_text:null}\n"
-        "Examples for party_variants on transactions (primary spoken form first):\n"
+        "Examples for party_variants on transactions and searches (primary spoken form first):\n"
         "- 'Subbaiah Limited' -> ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd', 'Subbayya Limited']\n"
         "- 'Lakshmi Mill' -> ['Lakshmi Mill', 'Laxmi Mill', 'Lakshmi Mills']\n"
         "- 'Santosh' -> ['Santosh', 'Santhosh']\n"
@@ -534,6 +614,11 @@ async def extract_voice(
         VoiceAction.CREATE_SUPPLIER,
         VoiceAction.CREATE_PARTY,
     }
+    search_actions = {
+        VoiceAction.SEARCH_CUSTOMER,
+        VoiceAction.SEARCH_SUPPLIER,
+        VoiceAction.SEARCH_PARTY,
+    }
     party_details: VoicePartyDetails | None = None
     if extracted.action == VoiceAction.CUSTOMER_TRANSACTION:
         extracted.supplier_transaction = None
@@ -549,13 +634,14 @@ async def extract_voice(
         extracted.customer_transaction = None
         extracted.supplier_transaction = None
 
-    tx_actions = {
+    resolvable_actions = {
         VoiceAction.CUSTOMER_TRANSACTION,
         VoiceAction.SUPPLIER_TRANSACTION,
+        *search_actions,
     }
     variants = (
         _clean_variants(extracted.party_variants)
-        if extracted.action in tx_actions
+        if extracted.action in resolvable_actions
         else []
     )
     party_query = variants[0] if variants else None
@@ -564,37 +650,47 @@ async def extract_voice(
     customer_resolution: CustomerResolutionResult | None = None
     supplier_resolution: SupplierResolutionResult | None = None
 
-    if extracted.action == VoiceAction.CUSTOMER_TRANSACTION:
-        status_val, matched, candidates, matched_by = await _resolve_party_for_voice(
+    if extracted.action in {
+        VoiceAction.CUSTOMER_TRANSACTION,
+        VoiceAction.SEARCH_CUSTOMER,
+    }:
+        (
+            customer_resolution,
+            supplier_resolution,
+        ) = await _resolve_search_and_transactions(
             db=db,
-            model=Customer,
             user_id=user_id,
+            party_variants=variants,
+            include_customers=True,
+            include_suppliers=False,
             party_role="customer",
-            party_variants=variants,
         )
-        customer_resolution = CustomerResolutionResult(
-            status=status_val,
-            customer=CustomerRead.model_validate(matched)
-            if matched is not None
-            else None,
-            candidates=[CustomerRead.model_validate(c) for c in candidates],
-            matched_by=matched_by,
-        )
-    elif extracted.action == VoiceAction.SUPPLIER_TRANSACTION:
-        status_val, matched, candidates, matched_by = await _resolve_party_for_voice(
+    elif extracted.action in {
+        VoiceAction.SUPPLIER_TRANSACTION,
+        VoiceAction.SEARCH_SUPPLIER,
+    }:
+        (
+            customer_resolution,
+            supplier_resolution,
+        ) = await _resolve_search_and_transactions(
             db=db,
-            model=Supplier,
             user_id=user_id,
-            party_role="supplier",
             party_variants=variants,
+            include_customers=False,
+            include_suppliers=True,
+            party_role="supplier",
         )
-        supplier_resolution = SupplierResolutionResult(
-            status=status_val,
-            supplier=SupplierRead.model_validate(matched)
-            if matched is not None
-            else None,
-            candidates=[SupplierRead.model_validate(c) for c in candidates],
-            matched_by=matched_by,
+    elif extracted.action == VoiceAction.SEARCH_PARTY:
+        (
+            customer_resolution,
+            supplier_resolution,
+        ) = await _resolve_search_and_transactions(
+            db=db,
+            user_id=user_id,
+            party_variants=variants,
+            include_customers=True,
+            include_suppliers=True,
+            party_role="customer or supplier",
         )
 
     return VoiceResponse(

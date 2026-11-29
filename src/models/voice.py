@@ -14,6 +14,9 @@ class VoiceAction(StrEnum):
     CREATE_CUSTOMER = "create_customer"
     CREATE_SUPPLIER = "create_supplier"
     CREATE_PARTY = "create_party"
+    SEARCH_CUSTOMER = "search_customer"
+    SEARCH_SUPPLIER = "search_supplier"
+    SEARCH_PARTY = "search_party"
     UNKNOWN = "unknown"
 
 
@@ -126,18 +129,22 @@ class VoiceExtraction(BaseModel):
     action: VoiceAction = Field(
         default=VoiceAction.UNKNOWN,
         description=(
-            "'supplier_transaction' ONLY when clearly recording a supplier/wholesaler/vendor credit or payment; "
-            "'customer_transaction' ONLY when clearly recording a customer's credit or payment; "
+            "'supplier_transaction' ONLY when recording an actual supplier/vendor credit or payment event (usually with a specific rupee amount); "
+            "'customer_transaction' ONLY when recording an actual customer credit or payment event (usually with a specific rupee amount); "
             "'create_customer' when clearly asked to add/create a new customer; "
             "'create_supplier' when clearly asked to add/create a new supplier/wholesaler/vendor; "
             "'create_party' when asked to add/create a new person/shop/party without specifying customer or supplier; "
-            "'unknown' if unintelligible or not a ledger command. Never guess."
+            "'search_customer' when asking/searching/opening ONLY for an explicitly named 'customer'; "
+            "'search_supplier' when asking/searching/opening ONLY for an explicitly named 'supplier'/'vendor'; "
+            "'search_party' for ANY account enquiry, balance/due question ('how much', 'entha', 'kitna', 'what is', 'baki'), "
+            "or search/find/open/show request without saying the word 'customer' or 'supplier' — NEVER classify a question with no amount to record as a transaction; "
+            "'unknown' if unintelligible, incomplete transaction fragment, or not a ledger command. Never guess."
         ),
     )
     party_variants: list[str] = Field(
         default_factory=list,
         description=(
-            "Spoken customer or supplier reference(s) for database matching when recording a transaction. "
+            "Spoken customer or supplier reference(s) for database matching when recording a transaction or searching. "
             "Put the primary exact spoken name, alias, or phone number first, followed by up to 4 likely "
             "Indian phonetic spelling variants, spoken aliases, phone number forms, or business suffix "
             "abbreviations/expansions (e.g. ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']). "
