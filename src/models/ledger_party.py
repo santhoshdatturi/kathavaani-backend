@@ -5,6 +5,11 @@ from sqlalchemy import JSON
 from sqlmodel import Field, SQLModel
 
 
+class PartyKind(StrEnum):
+    CUSTOMER = "customer"
+    SUPPLIER = "supplier"
+
+
 class EntityResolutionStatus(StrEnum):
     MATCHED = "matched"
     AMBIGUOUS = "ambiguous"
@@ -14,7 +19,6 @@ class EntityResolutionStatus(StrEnum):
 class PartyBase(SQLModel):
     name: str = Field(min_length=1, max_length=120, index=True)
     phone: str | None = Field(default=None, max_length=20, index=True)
-    notes: str | None = Field(default=None, max_length=500)
     aliases: list[str] = Field(
         default_factory=list,
         sa_type=JSON,
@@ -30,7 +34,6 @@ class PartyBase(SQLModel):
 class PartyUpdate(SQLModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     phone: str | None = Field(default=None, max_length=20)
-    notes: str | None = Field(default=None, max_length=500)
     aliases: list[str] | None = None
     photo_file_id: UUID | None = None
 

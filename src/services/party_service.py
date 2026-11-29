@@ -147,7 +147,6 @@ async def create_party[TParty: Customer | Supplier](
         user_id=user_id,
         name=" ".join(payload.name.strip().split()),
         phone=_clean_optional_str(payload.phone),
-        notes=_clean_optional_str(payload.notes),
         aliases=_dedupe_aliases(payload.aliases),
         photo_file_id=payload.photo_file_id,
         created_at=now,

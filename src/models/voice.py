@@ -11,7 +11,36 @@ from src.models.transaction import CustomerTransactionType, SupplierTransactionT
 class VoiceAction(StrEnum):
     CUSTOMER_TRANSACTION = "customer_transaction"
     SUPPLIER_TRANSACTION = "supplier_transaction"
+    CREATE_CUSTOMER = "create_customer"
+    CREATE_SUPPLIER = "create_supplier"
+    CREATE_PARTY = "create_party"
     UNKNOWN = "unknown"
+
+
+class VoicePartyDetails(BaseModel):
+    name: str | None = Field(
+        default=None,
+        description=(
+            "Full person or business name ONLY if creating a party or explicitly asked to set/change the name "
+            "(e.g. 'Ramesh Kumar', 'Subbayya Ltd'). Return null if the name should not change."
+        ),
+    )
+    phone: str | None = Field(
+        default=None,
+        description="Spoken phone digits ONLY if setting or changing the phone (e.g. '9876543210'), else null.",
+    )
+    clear_phone: bool = Field(
+        default=False,
+        description="True ONLY when explicitly asked to remove/clear the phone number; otherwise false.",
+    )
+    aliases_text: str | None = Field(
+        default=None,
+        description=(
+            "Final comma-separated nicknames or landmarks string ONLY when the user explicitly asked to add, change, "
+            "or remove landmarks/nicknames (append onto existing aliases_text if adding, update changed item if replacing, "
+            "or return '' to clear). MUST be null if landmarks/nicknames were not mentioned."
+        ),
+    )
 
 
 class VoiceCustomerTransactionData(BaseModel):
@@ -78,24 +107,41 @@ class VoiceSupplierExtraction(BaseModel):
     )
 
 
+class VoicePartyExtraction(BaseModel):
+    action: VoiceAction = Field(
+        default=VoiceAction.UNKNOWN,
+        description="'create_party' if at least one field was asked to be set/changed/removed; 'unknown' otherwise.",
+    )
+    party_details: VoicePartyDetails | None = Field(
+        default=None,
+        description="Form fields to update when action is 'create_party'; null if unknown.",
+    )
+    error_message: str | None = Field(
+        default=None,
+        description="Short message asking user to repeat ONLY when action is 'unknown'. Null otherwise.",
+    )
+
+
 class VoiceExtraction(BaseModel):
     action: VoiceAction = Field(
         default=VoiceAction.UNKNOWN,
         description=(
             "'supplier_transaction' ONLY when clearly recording a supplier/wholesaler/vendor credit or payment; "
             "'customer_transaction' ONLY when clearly recording a customer's credit or payment; "
-            "'unknown' if unintelligible, ambiguous between customer vs supplier, or not a ledger command. "
-            "Never default or guess."
+            "'create_customer' when clearly asked to add/create a new customer; "
+            "'create_supplier' when clearly asked to add/create a new supplier/wholesaler/vendor; "
+            "'create_party' when asked to add/create a new person/shop/party without specifying customer or supplier; "
+            "'unknown' if unintelligible or not a ledger command. Never guess."
         ),
     )
     party_variants: list[str] = Field(
         default_factory=list,
         description=(
-            "Spoken customer or supplier reference(s) for database matching. "
+            "Spoken customer or supplier reference(s) for database matching when recording a transaction. "
             "Put the primary exact spoken name, alias, or phone number first, followed by up to 4 likely "
             "Indian phonetic spelling variants, spoken aliases, phone number forms, or business suffix "
             "abbreviations/expansions (e.g. ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']). "
-            "Preserve names without translating. Empty list if none mentioned or action is 'unknown'."
+            "Empty list for party creation or when action is 'unknown'."
         ),
     )
     customer_transaction: VoiceCustomerTransactionData | None = Field(
@@ -106,12 +152,18 @@ class VoiceExtraction(BaseModel):
         default=None,
         description="Populate ONLY when action is 'supplier_transaction', otherwise null.",
     )
+    party_details: VoicePartyDetails | None = Field(
+        default=None,
+        description=(
+            "Populate ONLY when action is 'create_customer', 'create_supplier', or 'create_party', "
+            "otherwise null."
+        ),
+    )
     error_message: str | None = Field(
         default=None,
         description=(
             "Short user-facing message ONLY when action is 'unknown', explaining clearly what was missing or unclear "
-            "and asking the shopkeeper to say it again clearly (e.g. 'Please clearly say whether this is a customer or "
-            "supplier transaction, along with the name and amount.'). Null otherwise."
+            "and asking the shopkeeper to say it again clearly. Null otherwise."
         ),
     )
 
@@ -134,4 +186,5 @@ class VoiceResponse(BaseModel):
     supplier_transaction: VoiceSupplierTransactionData | None = None
     customer_resolution: CustomerResolutionResult | None = None
     supplier_resolution: SupplierResolutionResult | None = None
+    party_details: VoicePartyDetails | None = None
     error_message: str | None = None

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import settings
 from src.core.errors import DependencyUnavailable, ErrorCode, ExternalServiceFailed
 from src.models.customer import Customer, CustomerRead, CustomerResolutionResult
-from src.models.ledger_party import EntityResolutionStatus
+from src.models.ledger_party import EntityResolutionStatus, PartyKind
 from src.models.supplier import Supplier, SupplierRead, SupplierResolutionResult
 from src.models.voice import (
     VoiceAction,
@@ -20,6 +20,8 @@ from src.models.voice import (
     VoiceCustomerExtraction,
     VoiceCustomerTransactionData,
     VoiceExtraction,
+    VoicePartyDetails,
+    VoicePartyExtraction,
     VoiceResponse,
     VoiceSupplierExtraction,
     VoiceSupplierTransactionData,
@@ -120,6 +122,156 @@ def _clean_error_message(action: VoiceAction, raw: str | None) -> str | None:
         if cleaned:
             return cleaned
     return "Could not understand the command. Please speak clearly again."
+
+
+def _clean_phone_value(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    phone_raw = raw.strip()
+    digits = "".join(ch for ch in phone_raw if ch.isdigit())
+    return (f"+{digits}" if phone_raw.startswith("+") else digits)[:20] or None
+
+
+def _clean_aliases_text(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    seen: set[str] = set()
+    items: list[str] = []
+    for part in raw.split(","):
+        cleaned = " ".join(part.strip().split())[:120]
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+    return ", ".join(items)
+
+
+def _sanitize_party_details(
+    details: VoicePartyDetails | None,
+) -> VoicePartyDetails | None:
+    if details is None:
+        return None
+    name = (
+        (" ".join(details.name.strip().split())[:120] or None)
+        if details.name is not None
+        else None
+    )
+    phone = _clean_phone_value(details.phone)
+    clear_phone = bool(details.clear_phone) and phone is None
+    aliases_text = _clean_aliases_text(details.aliases_text)
+
+    if name is None and phone is None and not clear_phone and aliases_text is None:
+        return None
+    return VoicePartyDetails(
+        name=name,
+        phone=phone,
+        clear_phone=clear_phone,
+        aliases_text=aliases_text,
+    )
+
+
+async def extract_party_details_voice(
+    *,
+    audio_bytes: bytes,
+    mime_type: str,
+    party_kind: PartyKind = PartyKind.CUSTOMER,
+    current_name: str | None = None,
+    current_phone: str | None = None,
+    current_aliases: Sequence[str] | None = None,
+) -> VoicePartyExtraction:
+    """Extracts profile details or edits for an open customer/supplier form."""
+    clean_current_name = (
+        (" ".join(current_name.strip().split()) or None)
+        if current_name is not None
+        else None
+    )
+    clean_current_phone = _clean_phone_value(current_phone)
+    clean_current_aliases_text = ", ".join(
+        " ".join(a.strip().split()) for a in (current_aliases or ()) if a.strip()
+    )
+    current_state_json = json.dumps(
+        {
+            "name": clean_current_name,
+            "phone": clean_current_phone,
+            "aliases_text": clean_current_aliases_text or None,
+        },
+        ensure_ascii=False,
+    )
+    prompt = (
+        f"You are filling or updating a {party_kind.value} profile form for a kirana shopkeeper.\n"
+        f"{_LANGUAGE_NOTE}\n"
+        f"Current form state (JSON): {current_state_json}\n"
+        "Instructions:\n"
+        "- Set action='create_party' if the user gave details to fill, add, change, or remove; 'unknown' ONLY if unintelligible.\n"
+        "- Update ONLY the specific field(s) the user asked to set/change/remove—keep all untouched fields as null!\n"
+        "- Example: if user only says 'change name to Subbayya Ltd', return name='Subbayya Ltd', phone=null, aliases_text=null.\n"
+        "- Example: if user says 'add landmark Kadapa highway', return name=null, phone=null, and aliases_text with the existing "
+        "aliases_text plus 'Kadapa highway' separated by ', '.\n"
+        "- Example: if user says 'change landmark to Kadapa highway', return name=null, phone=null, and aliases_text with the "
+        "updated comma-separated aliases (without duplicating the replaced landmark).\n"
+        "- Example: if user says 'remove landmarks' / 'clear aliases', return aliases_text=''.\n"
+        "- Keep field labels like 'landmark', 'alias', 'name', 'phone' out of values.\n"
+        "Never guess or invent values."
+    )
+    result = await generate_structured_from_audio(
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        prompt=prompt,
+        response_schema=VoicePartyExtraction,
+    )
+    sanitized = _sanitize_party_details(result.party_details)
+    if result.action == VoiceAction.UNKNOWN or sanitized is None:
+        return VoicePartyExtraction(
+            action=VoiceAction.UNKNOWN,
+            party_details=None,
+            error_message=_clean_error_message(
+                VoiceAction.UNKNOWN, result.error_message
+            ),
+        )
+
+    next_name = (
+        sanitized.name
+        if sanitized.name is not None
+        and sanitized.name.lower() != (clean_current_name or "").lower()
+        else None
+    )
+    next_phone = (
+        sanitized.phone
+        if sanitized.phone is not None and sanitized.phone != clean_current_phone
+        else None
+    )
+    clear_phone = (
+        sanitized.clear_phone and next_phone is None and clean_current_phone is not None
+    )
+    next_aliases_text = (
+        sanitized.aliases_text
+        if sanitized.aliases_text is not None
+        and sanitized.aliases_text.lower() != clean_current_aliases_text.lower()
+        else None
+    )
+
+    if (
+        next_name is None
+        and next_phone is None
+        and not clear_phone
+        and next_aliases_text is None
+    ):
+        return VoicePartyExtraction(
+            action=VoiceAction.UNKNOWN,
+            party_details=None,
+            error_message="No changes detected. Please clearly say the field you want to update.",
+        )
+
+    return VoicePartyExtraction(
+        action=VoiceAction.CREATE_PARTY,
+        party_details=VoicePartyDetails(
+            name=next_name,
+            phone=next_phone,
+            clear_phone=clear_phone,
+            aliases_text=next_aliases_text,
+        ),
+        error_message=None,
+    )
 
 
 async def extract_customer_voice(
@@ -341,24 +493,31 @@ async def extract_voice(
     audio_bytes: bytes,
     mime_type: str,
 ) -> VoiceResponse:
-    """Extracts customer or supplier voice command and resolves the target party."""
+    """Extracts voice ledger transactions or party creation commands."""
     prompt = (
         "You are interpreting a kirana shopkeeper's voice command.\n"
         f"{_LANGUAGE_NOTE}\n"
         "Extract structured fields according to the response schema.\n"
-        "Only set action to 'customer_transaction' or 'supplier_transaction' when the spoken command is clear; "
-        "do NOT default to customer_transaction—if the audio is unintelligible, incomplete, or ambiguous between "
-        "customer and supplier, set action to 'unknown' and fill error_message telling the user to say it clearly again.\n"
-        "Examples for party_variants (primary spoken form first):\n"
+        "Only choose a transaction or creation action when the spoken command is clear; "
+        "do NOT default to customer_transaction—if the audio is unintelligible or unrelated, set action to 'unknown' "
+        "and fill error_message telling the user to say it clearly again.\n"
+        "Examples for party creation:\n"
+        "- 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> action='create_customer', "
+        "party_details={name:'Ramesh Kumar', phone:'9876543210', aliases_text:'Temple Ramesh'}\n"
+        "- 'Add supplier Subbayya Ltd phone 2390857023' -> action='create_supplier', "
+        "party_details={name:'Subbayya Ltd', phone:'2390857023', aliases_text:null}\n"
+        "- 'Add new party Suresh 9123456780' (no customer/supplier stated) -> action='create_party', "
+        "party_details={name:'Suresh', phone:'9123456780', aliases_text:null}\n"
+        "Examples for party_variants on transactions (primary spoken form first):\n"
         "- 'Subbaiah Limited' -> ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd', 'Subbayya Limited']\n"
         "- 'Lakshmi Mill' -> ['Lakshmi Mill', 'Laxmi Mill', 'Lakshmi Mills']\n"
         "- 'Santosh' -> ['Santosh', 'Santhosh']\n"
         "- 'Ramesh Reddy' -> ['Ramesh Reddy', 'Ramesh Reddi', 'Ramesh Redy']\n"
         "- 'Sri Sai Traders' -> ['Sri Sai Traders', 'Sree Sai Traders']\n"
         "- '9000011111' -> ['9000011111']\n"
-        "Examples for customer actions: 'Ramesh account lo 200 add cheyyi' -> customer_transaction/credit_given 200; "
+        "Examples for customer transactions: 'Ramesh account lo 200 add cheyyi' -> customer_transaction/credit_given 200; "
         "'Ramesh paid 100' -> customer_transaction/payment_received 100.\n"
-        "Examples for supplier actions: 'I owe the rice supplier 2000' -> supplier_transaction/credit_received 2000; "
+        "Examples for supplier transactions: 'I owe the rice supplier 2000' -> supplier_transaction/credit_received 2000; "
         "'paid milk supplier 500' -> supplier_transaction/payment_made 500.\n"
         "Never guess or invent values."
     )
@@ -370,17 +529,33 @@ async def extract_voice(
     )
     _sanitize_tx(extracted.customer_transaction)
     _sanitize_tx(extracted.supplier_transaction)
+    create_actions = {
+        VoiceAction.CREATE_CUSTOMER,
+        VoiceAction.CREATE_SUPPLIER,
+        VoiceAction.CREATE_PARTY,
+    }
+    party_details: VoicePartyDetails | None = None
     if extracted.action == VoiceAction.CUSTOMER_TRANSACTION:
         extracted.supplier_transaction = None
     elif extracted.action == VoiceAction.SUPPLIER_TRANSACTION:
         extracted.customer_transaction = None
+    elif extracted.action in create_actions:
+        extracted.customer_transaction = None
+        extracted.supplier_transaction = None
+        party_details = (
+            _sanitize_party_details(extracted.party_details) or VoicePartyDetails()
+        )
     else:
         extracted.customer_transaction = None
         extracted.supplier_transaction = None
 
+    tx_actions = {
+        VoiceAction.CUSTOMER_TRANSACTION,
+        VoiceAction.SUPPLIER_TRANSACTION,
+    }
     variants = (
         _clean_variants(extracted.party_variants)
-        if extracted.action != VoiceAction.UNKNOWN
+        if extracted.action in tx_actions
         else []
     )
     party_query = variants[0] if variants else None
@@ -429,5 +604,6 @@ async def extract_voice(
         supplier_transaction=extracted.supplier_transaction,
         customer_resolution=customer_resolution,
         supplier_resolution=supplier_resolution,
+        party_details=party_details,
         error_message=error_message,
     )

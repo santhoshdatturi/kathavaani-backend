@@ -12,6 +12,8 @@ from src.models.voice import (
     VoiceCustomerExtraction,
     VoiceCustomerTransactionData,
     VoiceExtraction,
+    VoicePartyDetails,
+    VoicePartyExtraction,
     VoiceSupplierExtraction,
     VoiceSupplierTransactionData,
 )
@@ -36,6 +38,12 @@ async def test_voice_requires_authentication(client: AsyncClient) -> None:
         files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
     )
     assert home_resp.status_code == 401
+
+    party_resp = await client.post(
+        "/v1/voice/party",
+        files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+    )
+    assert party_resp.status_code == 401
 
 
 async def test_unconfigured_gemini_returns_503_and_logs(
@@ -436,3 +444,128 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
         unknown_data["error_message"]
         == "Please clearly say customer or supplier, name, and amount."
     )
+
+
+async def test_voice_party_creation_and_form_fill(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    # 1. Home voice "create_supplier" extracts cleaned party_details with no DB resolution
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.CREATE_SUPPLIER,
+            party_details=VoicePartyDetails(
+                name="  Subbayya   Ltd ",
+                phone=" 239-085-7023 ",
+                aliases_text="Rice Mill, rice mill, Main Road",
+            ),
+        ),
+    ):
+        sup_create_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert sup_create_resp.status_code == 200
+    sup_data = sup_create_resp.json()
+    assert sup_data["action"] == "create_supplier"
+    assert sup_data["customer_resolution"] is None
+    assert sup_data["supplier_resolution"] is None
+    assert sup_data["party_details"] == {
+        "name": "Subbayya Ltd",
+        "phone": "2390857023",
+        "clear_phone": False,
+        "aliases_text": "Rice Mill, Main Road",
+    }
+
+    # 2. Form voice endpoint /v1/voice/party extracts details directly for open modal
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoicePartyExtraction(
+            action=VoiceAction.CREATE_PARTY,
+            party_details=VoicePartyDetails(
+                name="Ramesh Kumar",
+                phone="98765 43210",
+                aliases_text="Temple Ramesh",
+            ),
+        ),
+    ):
+        form_resp = await client.post(
+            "/v1/voice/party?party_kind=customer",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert form_resp.status_code == 200
+    assert form_resp.json() == {
+        "action": "create_party",
+        "party_details": {
+            "name": "Ramesh Kumar",
+            "phone": "9876543210",
+            "clear_phone": False,
+            "aliases_text": "Temple Ramesh",
+        },
+        "error_message": None,
+    }
+
+    # 3. Changing name alone leaves aliases_text untouched (null), and passes current state in prompt
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoicePartyExtraction(
+            action=VoiceAction.CREATE_PARTY,
+            party_details=VoicePartyDetails(
+                name="Subbayya Wholesale",
+                phone=None,
+                aliases_text=None,
+            ),
+        ),
+    ) as mock_gen:
+        edit_resp = await client.post(
+            "/v1/voice/party?party_kind=supplier",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+            data={
+                "current_name": "Subbayya Ltd",
+                "current_phone": "8765439872",
+                "current_aliases": '["Kadapa highway"]',
+            },
+        )
+    assert edit_resp.status_code == 200
+    prompt_sent = mock_gen.call_args.kwargs["prompt"]
+    assert "Subbayya Ltd" in prompt_sent
+    assert "Kadapa highway" in prompt_sent
+    assert edit_resp.json()["party_details"] == {
+        "name": "Subbayya Wholesale",
+        "phone": None,
+        "clear_phone": False,
+        "aliases_text": None,
+    }
+
+    # 4. When Gemini echoes unchanged existing values, endpoint returns unknown (no fake success)
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoicePartyExtraction(
+            action=VoiceAction.CREATE_PARTY,
+            party_details=VoicePartyDetails(
+                name="Subbayya Ltd",
+                phone="8765439872",
+                aliases_text="Kadapa highway",
+            ),
+        ),
+    ):
+        noop_resp = await client.post(
+            "/v1/voice/party?party_kind=supplier",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+            data={
+                "current_name": "Subbayya Ltd",
+                "current_phone": "8765439872",
+                "current_aliases": '["Kadapa highway"]',
+            },
+        )
+    assert noop_resp.status_code == 200
+    assert noop_resp.json()["action"] == "unknown"
+    assert noop_resp.json()["party_details"] is None

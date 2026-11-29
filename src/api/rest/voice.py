@@ -1,14 +1,17 @@
+import json
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_current_user_id
 from src.core.errors import ValidationFailed
 from src.infrastructure.database import get_db_session
+from src.models.ledger_party import PartyKind
 from src.models.voice import (
     VoiceCustomerExtraction,
+    VoicePartyExtraction,
     VoiceResponse,
     VoiceSupplierExtraction,
 )
@@ -40,6 +43,37 @@ async def extract_voice(
         user_id=current_user_id,
         audio_bytes=audio_bytes,
         mime_type=mime_type,
+    )
+
+
+@router.post("/party")
+async def extract_party_voice(
+    audio: Annotated[UploadFile, File(...)],
+    current_user_id: Annotated[str, Depends(get_current_user_id)],
+    party_kind: Annotated[PartyKind, Query()] = PartyKind.CUSTOMER,
+    current_name: Annotated[str | None, Form()] = None,
+    current_phone: Annotated[str | None, Form()] = None,
+    current_aliases: Annotated[str | None, Form()] = None,
+) -> VoicePartyExtraction:
+    del current_user_id
+    parsed_aliases: list[str] = []
+    if current_aliases is not None:
+        try:
+            loaded = json.loads(current_aliases)
+            if isinstance(loaded, list):
+                parsed_aliases = [str(item) for item in loaded]
+        except json.JSONDecodeError:
+            parsed_aliases = [
+                part.strip() for part in current_aliases.split(",") if part.strip()
+            ]
+    audio_bytes, mime_type = await _read_audio_upload(audio)
+    return await voice_service.extract_party_details_voice(
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        party_kind=party_kind,
+        current_name=current_name,
+        current_phone=current_phone,
+        current_aliases=parsed_aliases,
     )
 
 

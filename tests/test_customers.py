@@ -45,10 +45,10 @@ async def test_customer_crud_ownership_and_soft_archive(
     patch_resp = await client.patch(
         f"/v1/customers/{customer_id}",
         headers=auth_headers,
-        json={"notes": "Regular milk buyer"},
+        json={"phone": "9998887776"},
     )
     assert patch_resp.status_code == 200
-    assert patch_resp.json()["notes"] == "Regular milk buyer"
+    assert patch_resp.json()["phone"] == "9998887776"
 
     # Soft archive hides from active list & resolution, but GET by ID still preserves record
     del_resp = await client.delete(f"/v1/customers/{customer_id}", headers=auth_headers)
