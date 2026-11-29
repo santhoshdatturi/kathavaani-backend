@@ -16,6 +16,8 @@ from src.models.ledger_party import EntityResolutionStatus, PartyKind
 from src.models.supplier import Supplier, SupplierRead, SupplierResolutionResult
 from src.models.voice import (
     VoiceAction,
+    VoiceBatchExtractionItem,
+    VoiceBatchItem,
     VoiceCandidateSelection,
     VoiceCustomerExtraction,
     VoiceCustomerTransactionData,
@@ -463,25 +465,16 @@ async def _resolve_scored_candidates(
     return picked[:5], "ai" if picked else None
 
 
-async def _resolve_search_and_transactions(
+async def _rank_party_pool(
     *,
     db: AsyncSession,
     user_id: str,
     party_variants: Sequence[str],
     include_customers: bool,
     include_suppliers: bool,
-    party_role: str,
-) -> tuple[CustomerResolutionResult | None, SupplierResolutionResult | None]:
+) -> list[tuple[PartyKind, Customer | Supplier, float, str]]:
     if not party_variants:
-        return (
-            CustomerResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
-            if include_customers
-            else None,
-            SupplierResolutionResult(status=EntityResolutionStatus.NOT_FOUND)
-            if include_suppliers
-            else None,
-        )
-
+        return []
     combined: list[tuple[PartyKind, Customer | Supplier, float, str]] = []
     if include_customers:
         c_scored = await party_service.rank_party_candidates(
@@ -499,14 +492,17 @@ async def _resolve_search_and_transactions(
             (PartyKind.SUPPLIER, item.party, item.score, item.matched_by)
             for item in s_scored
         )
-
     combined.sort(key=lambda item: item[2], reverse=True)
-    selected, matched_by = await _resolve_scored_candidates(
-        candidates=combined,
-        party_role=party_role,
-        party_variants=party_variants,
-    )
+    return combined
 
+
+def _build_resolution_results(
+    selected: Sequence[tuple[PartyKind, Customer | Supplier]],
+    matched_by: str | None,
+    *,
+    include_customers: bool,
+    include_suppliers: bool,
+) -> tuple[CustomerResolutionResult | None, SupplierResolutionResult | None]:
     cust_matches = [
         p for k, p in selected if k == PartyKind.CUSTOMER and isinstance(p, Customer)
     ]
@@ -552,63 +548,139 @@ async def _resolve_search_and_transactions(
     return cust_res, sup_res
 
 
-async def extract_voice(
+async def _resolve_search_and_transactions(
     *,
     db: AsyncSession,
     user_id: str,
-    audio_bytes: bytes,
-    mime_type: str,
+    party_variants: Sequence[str],
+    include_customers: bool,
+    include_suppliers: bool,
+    party_role: str,
+) -> tuple[CustomerResolutionResult | None, SupplierResolutionResult | None]:
+    if not party_variants:
+        return _build_resolution_results(
+            [],
+            None,
+            include_customers=include_customers,
+            include_suppliers=include_suppliers,
+        )
+
+    combined = await _rank_party_pool(
+        db=db,
+        user_id=user_id,
+        party_variants=party_variants,
+        include_customers=include_customers,
+        include_suppliers=include_suppliers,
+    )
+    selected, matched_by = await _resolve_scored_candidates(
+        candidates=combined,
+        party_role=party_role,
+        party_variants=party_variants,
+    )
+    return _build_resolution_results(
+        selected,
+        matched_by,
+        include_customers=include_customers,
+        include_suppliers=include_suppliers,
+    )
+
+
+_MAX_BATCH_ITEMS = 10
+
+
+def _infer_batch_party_kind(
+    raw_items: Sequence[VoiceBatchExtractionItem],
+) -> PartyKind:
+    for item in raw_items:
+        if item.action == VoiceAction.SUPPLIER_TRANSACTION:
+            return PartyKind.SUPPLIER
+        if item.action == VoiceAction.CUSTOMER_TRANSACTION:
+            return PartyKind.CUSTOMER
+    return PartyKind.CUSTOMER
+
+
+async def _resolve_batch_items(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    raw_items: Sequence[VoiceBatchExtractionItem],
+) -> list[VoiceBatchItem]:
+    batch_kind = _infer_batch_party_kind(raw_items)
+    allowed_tx = (
+        VoiceAction.SUPPLIER_TRANSACTION
+        if batch_kind == PartyKind.SUPPLIER
+        else VoiceAction.CUSTOMER_TRANSACTION
+    )
+
+    prepared: list[
+        tuple[
+            VoiceAction,
+            VoiceBatchExtractionItem,
+            list[str],
+            list[tuple[PartyKind, Customer | Supplier, float, str]],
+        ]
+    ] = []
+
+    for item in raw_items:
+        if item.action != allowed_tx:
+            continue
+        _sanitize_tx(item.customer_transaction)
+        _sanitize_tx(item.supplier_transaction)
+        if batch_kind == PartyKind.SUPPLIER:
+            item.customer_transaction = None
+        else:
+            item.supplier_transaction = None
+        variants = _clean_variants(item.party_variants)
+        pool = await _rank_party_pool(
+            db=db,
+            user_id=user_id,
+            party_variants=variants,
+            include_customers=batch_kind == PartyKind.CUSTOMER,
+            include_suppliers=batch_kind == PartyKind.SUPPLIER,
+        )
+        prepared.append((item.action, item, variants, pool))
+        if len(prepared) >= _MAX_BATCH_ITEMS:
+            break
+
+    async def _resolve_entry(
+        entry: tuple[
+            VoiceAction,
+            VoiceBatchExtractionItem,
+            list[str],
+            list[tuple[PartyKind, Customer | Supplier, float, str]],
+        ],
+    ) -> VoiceBatchItem:
+        action, item, variants, pool = entry
+        is_supplier = action == VoiceAction.SUPPLIER_TRANSACTION
+        selected, matched_by = await _resolve_scored_candidates(
+            candidates=pool,
+            party_role="supplier" if is_supplier else "customer",
+            party_variants=variants,
+        )
+        cust_res, sup_res = _build_resolution_results(
+            selected,
+            matched_by,
+            include_customers=not is_supplier,
+            include_suppliers=is_supplier,
+        )
+        return VoiceBatchItem(
+            action=action,
+            party_query=variants[0] if variants else None,
+            customer_transaction=item.customer_transaction,
+            supplier_transaction=item.supplier_transaction,
+            customer_resolution=cust_res,
+            supplier_resolution=sup_res,
+        )
+
+    return list(await asyncio.gather(*(_resolve_entry(e) for e in prepared)))
+
+
+async def _resolve_single_action_response(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    extracted: VoiceExtraction,
 ) -> VoiceResponse:
-    """Extracts voice ledger transactions, party creation, or party search commands."""
-    prompt = (
-        "You are interpreting a kirana shopkeeper's voice command.\n"
-        f"{_LANGUAGE_NOTE}\n"
-        "Extract structured fields according to the response schema.\n"
-        "Only choose a transaction, creation, or search action when the spoken command is clear; "
-        "do NOT default to customer_transaction—if the audio is unintelligible or incomplete, set action to 'unknown' "
-        "and fill error_message telling the user to say it clearly again.\n"
-        "CRITICAL — Question/Enquiry vs Recording Transaction (in ANY language or mixed speech):\n"
-        "- If the speaker is ASKING a question about a balance/amount/account (e.g. 'how much', 'what is', 'check', "
-        "'entha', 'kitna', 'evvalavu', 'eshtu', 'ethra', 'koto', 'kiti', 'ketlu', 'kinna', 'kete', 'kiman', 'baki') "
-        "with NO specific rupee amount being recorded, it is an ENQUIRY—NEVER return 'customer_transaction' or 'supplier_transaction'.\n"
-        "- For any search/open/enquiry, ALWAYS use action='search_party' (searches both customers & suppliers) UNLESS the speaker explicitly "
-        "used the word 'customer' (-> 'search_customer') or 'supplier'/'vendor'/'wholesaler' (-> 'search_supplier').\n"
-        "Examples for search, open, or enquiry:\n"
-        "- 'Laxmi rice mill ki nenu entha pay cheyyali' / 'How much do I pay Subbayya?' / 'Subbayya ki entha ivvali?' -> "
-        "action='search_party', party_variants=['Laxmi Rice Mill', 'Lakshmi Rice Mill', 'Laxmi Mill']\n"
-        "- 'Ramesh naku entha ivvali?' / 'Ramesh kitna dega?' / 'What is Ramesh balance?' / 'Open 9876543210' -> "
-        "action='search_party', party_variants=['Ramesh']\n"
-        "- 'Search customer Ramesh' / 'Open Ramesh customer page' -> action='search_customer', party_variants=['Ramesh']\n"
-        "- 'Find supplier Subbaiah Limited' / 'Check supplier Subbayya balance' -> "
-        "action='search_supplier', party_variants=['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']\n"
-        "Examples for party creation:\n"
-        "- 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> action='create_customer', "
-        "party_details={name:'Ramesh Kumar', phone:'9876543210', aliases_text:'Temple Ramesh'}\n"
-        "- 'Add supplier Subbayya Ltd phone 2390857023' -> action='create_supplier', "
-        "party_details={name:'Subbayya Ltd', phone:'2390857023', aliases_text:null}\n"
-        "- 'Add new party Suresh 9123456780' (no customer/supplier stated) -> action='create_party', "
-        "party_details={name:'Suresh', phone:'9123456780', aliases_text:null}\n"
-        "Examples for party_variants on transactions and searches (primary spoken form first):\n"
-        "- 'Subbaiah Limited' -> ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd', 'Subbayya Limited']\n"
-        "- 'Lakshmi Mill' -> ['Lakshmi Mill', 'Laxmi Mill', 'Lakshmi Mills']\n"
-        "- 'Santosh' -> ['Santosh', 'Santhosh']\n"
-        "- 'Ramesh Reddy' -> ['Ramesh Reddy', 'Ramesh Reddi', 'Ramesh Redy']\n"
-        "- 'Sri Sai Traders' -> ['Sri Sai Traders', 'Sree Sai Traders']\n"
-        "- '9000011111' -> ['9000011111']\n"
-        "Examples for customer transactions: 'Ramesh account lo 200 add cheyyi' -> customer_transaction/credit_given 200; "
-        "'Ramesh paid 100' -> customer_transaction/payment_received 100.\n"
-        "Examples for supplier transactions: 'I owe the rice supplier 2000' -> supplier_transaction/credit_received 2000; "
-        "'paid milk supplier 500' -> supplier_transaction/payment_made 500.\n"
-        "Never guess or invent values."
-    )
-    extracted = await generate_structured_from_audio(
-        audio_bytes=audio_bytes,
-        mime_type=mime_type,
-        prompt=prompt,
-        response_schema=VoiceExtraction,
-    )
-    _sanitize_tx(extracted.customer_transaction)
-    _sanitize_tx(extracted.supplier_transaction)
     create_actions = {
         VoiceAction.CREATE_CUSTOMER,
         VoiceAction.CREATE_SUPPLIER,
@@ -702,4 +774,110 @@ async def extract_voice(
         supplier_resolution=supplier_resolution,
         party_details=party_details,
         error_message=error_message,
+    )
+
+
+async def extract_voice(
+    *,
+    db: AsyncSession,
+    user_id: str,
+    audio_bytes: bytes,
+    mime_type: str,
+) -> VoiceResponse:
+    """Extracts single or multi-entry voice ledger transactions, party creation, or party search commands."""
+    prompt = (
+        "You are interpreting a kirana shopkeeper's voice command.\n"
+        f"{_LANGUAGE_NOTE}\n"
+        "Extract structured fields according to the response schema.\n"
+        "Single command vs Multi-entry ('batch'):\n"
+        "- If the recording has ONLY ONE command (1 transaction, 1 search/enquiry, or 1 party creation), "
+        "populate the top-level action and fields as usual, and leave batch_items=[].\n"
+        "- If the recording dictates TWO OR MORE transactions of ONE party kind in one breath "
+        "(either multiple customers: 'Ramesh credit 3300, Santosh 5000', 'Ramesh took 450, Suresh paid 1000', "
+        "OR multiple suppliers when explicitly mentioning suppliers/vendors/mills: 'paid 2500 to Subbayya suppliers, owe 4000 to Lakshmi supplier'), "
+        "set action='batch' and put each transaction into batch_items (up to 10 items, all using the SAME transaction action).\n"
+        "CRITICAL — Customer vs Supplier classification:\n"
+        "- DEFAULT TO 'customer_transaction' whenever a name/person is logged with credit/payment (e.g. 'Ramesh 3300 credit, Santosh 5000' -> customer_transaction/credit_given).\n"
+        "- Choose 'supplier_transaction' ONLY when the speaker explicitly mentions a supplier/vendor/wholesaler/mill or clearly states buying stock from a supplier or paying a supplier.\n"
+        "Only choose a transaction, batch, creation, or search action when spoken clearly; "
+        "do NOT default to customer_transaction—if audio is unintelligible or incomplete, set action to 'unknown' "
+        "and fill error_message telling the user to say it clearly again.\n"
+        "CRITICAL — Question/Enquiry vs Recording Transaction (in ANY language or mixed speech):\n"
+        "- If the speaker is ASKING a question about a balance/amount/account (e.g. 'how much', 'what is', 'check', "
+        "'entha', 'kitna', 'evvalavu', 'eshtu', 'ethra', 'koto', 'kiti', 'ketlu', 'kinna', 'kete', 'kiman', 'baki') "
+        "with NO specific rupee amount being recorded, it is an ENQUIRY—NEVER return 'customer_transaction', "
+        "'supplier_transaction', or 'batch'.\n"
+        "- For any search/open/enquiry, ALWAYS use action='search_party' (searches both customers & suppliers) UNLESS the speaker explicitly "
+        "used the word 'customer' (-> 'search_customer') or 'supplier'/'vendor'/'wholesaler' (-> 'search_supplier').\n"
+        "Examples for search, open, or enquiry:\n"
+        "- 'Laxmi rice mill ki nenu entha pay cheyyali' / 'How much do I pay Subbayya?' / 'Subbayya ki entha ivvali?' -> "
+        "action='search_party', party_variants=['Laxmi Rice Mill', 'Lakshmi Rice Mill', 'Laxmi Mill']\n"
+        "- 'Ramesh naku entha ivvali?' / 'Ramesh kitna dega?' / 'What is Ramesh balance?' / 'Open 9876543210' -> "
+        "action='search_party', party_variants=['Ramesh']\n"
+        "- 'Search customer Ramesh' / 'Open Ramesh customer page' -> action='search_customer', party_variants=['Ramesh']\n"
+        "- 'Find supplier Subbaiah Limited' / 'Check supplier Subbayya balance' -> "
+        "action='search_supplier', party_variants=['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']\n"
+        "Examples for party creation:\n"
+        "- 'Add customer Ramesh Kumar 9876543210 Temple Ramesh' -> action='create_customer', "
+        "party_details={name:'Ramesh Kumar', phone:'9876543210', aliases_text:'Temple Ramesh'}\n"
+        "- 'Add supplier Subbayya Ltd phone 2390857023' -> action='create_supplier', "
+        "party_details={name:'Subbayya Ltd', phone:'2390857023', aliases_text:null}\n"
+        "- 'Add new party Suresh 9123456780' (no customer/supplier stated) -> action='create_party', "
+        "party_details={name:'Suresh', phone:'9123456780', aliases_text:null}\n"
+        "Examples for party_variants on transactions and searches (primary spoken form first):\n"
+        "- 'Subbaiah Limited' -> ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd', 'Subbayya Limited']\n"
+        "- 'Lakshmi Mill' -> ['Lakshmi Mill', 'Laxmi Mill', 'Lakshmi Mills']\n"
+        "- 'Santosh' -> ['Santosh', 'Santhosh']\n"
+        "- 'Ramesh Reddy' -> ['Ramesh Reddy', 'Ramesh Reddi', 'Ramesh Redy']\n"
+        "- 'Sri Sai Traders' -> ['Sri Sai Traders', 'Sree Sai Traders']\n"
+        "- '9000011111' -> ['9000011111']\n"
+        "Examples for customer transactions: 'Ramesh account lo 200 add cheyyi' -> customer_transaction/credit_given 200; "
+        "'Ramesh paid 100' -> customer_transaction/payment_received 100.\n"
+        "Examples for supplier transactions: 'I owe the rice supplier 2000' -> supplier_transaction/credit_received 2000; "
+        "'paid milk supplier 500' -> supplier_transaction/payment_made 500.\n"
+        "Never guess or invent values."
+    )
+    extracted = await generate_structured_from_audio(
+        audio_bytes=audio_bytes,
+        mime_type=mime_type,
+        prompt=prompt,
+        response_schema=VoiceExtraction,
+    )
+    _sanitize_tx(extracted.customer_transaction)
+    _sanitize_tx(extracted.supplier_transaction)
+
+    if extracted.action == VoiceAction.BATCH:
+        batch_items = await _resolve_batch_items(
+            db=db,
+            user_id=user_id,
+            raw_items=extracted.batch_items,
+        )
+        if not batch_items:
+            return VoiceResponse(
+                action=VoiceAction.UNKNOWN,
+                error_message=_clean_error_message(
+                    VoiceAction.UNKNOWN, extracted.error_message
+                ),
+            )
+        if len(batch_items) == 1:
+            only = batch_items[0]
+            return VoiceResponse(
+                action=only.action,
+                party_query=only.party_query,
+                customer_transaction=only.customer_transaction,
+                supplier_transaction=only.supplier_transaction,
+                customer_resolution=only.customer_resolution,
+                supplier_resolution=only.supplier_resolution,
+                error_message=None,
+            )
+        return VoiceResponse(
+            action=VoiceAction.BATCH,
+            batch_items=batch_items,
+            error_message=None,
+        )
+
+    return await _resolve_single_action_response(
+        db=db,
+        user_id=user_id,
+        extracted=extracted,
     )

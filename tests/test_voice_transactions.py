@@ -8,6 +8,7 @@ from src.core.config import settings
 from src.models.transaction import CustomerTransactionType, SupplierTransactionType
 from src.models.voice import (
     VoiceAction,
+    VoiceBatchExtractionItem,
     VoiceCandidateSelection,
     VoiceCustomerExtraction,
     VoiceCustomerTransactionData,
@@ -662,3 +663,191 @@ async def test_voice_search_across_customers_and_suppliers(
     assert cust_only_data["customer_resolution"]["status"] == "matched"
     assert cust_only_data["customer_resolution"]["customer"]["id"] == cust["id"]
     assert cust_only_data["supplier_resolution"] is None
+
+
+async def test_voice_batch_extracts_and_resolves_multiple_entries(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ramesh1 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Ramesh Anna", "aliases": ["Temple Ramesh"]},
+        )
+    ).json()
+    ramesh2 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Ramesh Dairy"},
+        )
+    ).json()
+    suresh = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Suresh Kumar"},
+        )
+    ).json()
+    subbayya = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Subbayya Suppliers"},
+        )
+    ).json()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    # 1. Customer batch resolves matched, ambiguous, and create_customer while enforcing single party kind (drops stray supplier item)
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.BATCH,
+            batch_items=[
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.CUSTOMER_TRANSACTION,
+                    party_variants=["Temple Ramesh"],
+                    customer_transaction=VoiceCustomerTransactionData(
+                        type=CustomerTransactionType.CREDIT_GIVEN,
+                        amount=Decimal("450.00"),
+                    ),
+                ),
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.CUSTOMER_TRANSACTION,
+                    party_variants=["Ramesh"],
+                    customer_transaction=VoiceCustomerTransactionData(
+                        type=CustomerTransactionType.PAYMENT_RECEIVED,
+                        amount=Decimal("300.00"),
+                    ),
+                ),
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.SUPPLIER_TRANSACTION,
+                    party_variants=["Subbayya Suppliers"],
+                    supplier_transaction=VoiceSupplierTransactionData(
+                        type=SupplierTransactionType.PAYMENT_MADE,
+                        amount=Decimal("2500.00"),
+                    ),
+                ),
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.CUSTOMER_TRANSACTION,
+                    party_variants=["Suresh Kumar"],
+                    customer_transaction=VoiceCustomerTransactionData(
+                        type=CustomerTransactionType.PAYMENT_RECEIVED,
+                        amount=Decimal("1000.00"),
+                    ),
+                ),
+            ],
+        ),
+    ):
+        batch_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert batch_resp.status_code == 200
+    batch_data = batch_resp.json()
+    assert batch_data["action"] == "batch"
+    items = batch_data["batch_items"]
+    assert len(items) == 3
+
+    assert items[0]["action"] == "customer_transaction"
+    assert items[0]["customer_resolution"]["status"] == "matched"
+    assert items[0]["customer_resolution"]["customer"]["id"] == ramesh1["id"]
+    assert "note" not in items[0]
+
+    assert items[1]["action"] == "customer_transaction"
+    assert items[1]["customer_resolution"]["status"] == "ambiguous"
+    assert {c["id"] for c in items[1]["customer_resolution"]["candidates"]} == {
+        ramesh1["id"],
+        ramesh2["id"],
+    }
+
+    assert items[2]["action"] == "customer_transaction"
+    assert items[2]["customer_resolution"]["status"] == "matched"
+    assert items[2]["customer_resolution"]["customer"]["id"] == suresh["id"]
+
+    # 1b. Supplier-only batch resolves only suppliers
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.BATCH,
+            batch_items=[
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.SUPPLIER_TRANSACTION,
+                    party_variants=["Subbayya Suppliers"],
+                    supplier_transaction=VoiceSupplierTransactionData(
+                        type=SupplierTransactionType.PAYMENT_MADE,
+                        amount=Decimal("2500.00"),
+                    ),
+                ),
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.SUPPLIER_TRANSACTION,
+                    party_variants=["Unknown Supplier"],
+                    supplier_transaction=VoiceSupplierTransactionData(
+                        type=SupplierTransactionType.CREDIT_RECEIVED,
+                        amount=Decimal("1200.00"),
+                    ),
+                ),
+            ],
+        ),
+    ):
+        sup_batch_resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert sup_batch_resp.status_code == 200
+    sup_items = sup_batch_resp.json()["batch_items"]
+    assert len(sup_items) == 2
+    assert sup_items[0]["action"] == "supplier_transaction"
+    assert sup_items[0]["supplier_resolution"]["supplier"]["id"] == subbayya["id"]
+    assert sup_items[0]["customer_resolution"] is None
+    assert sup_items[1]["supplier_resolution"]["status"] == "not_found"
+
+    # 2. Single-item batch unwraps into normal single-command response
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.BATCH,
+            batch_items=[
+                VoiceBatchExtractionItem(
+                    action=VoiceAction.CUSTOMER_TRANSACTION,
+                    party_variants=["Suresh Kumar"],
+                    customer_transaction=VoiceCustomerTransactionData(
+                        type=CustomerTransactionType.PAYMENT_RECEIVED,
+                        amount=Decimal("250.00"),
+                    ),
+                ),
+            ],
+        ),
+    ):
+        single_unwrap = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert single_unwrap.status_code == 200
+    unwrap_data = single_unwrap.json()
+    assert unwrap_data["action"] == "customer_transaction"
+    assert unwrap_data["batch_items"] == []
+    assert unwrap_data["customer_resolution"]["status"] == "matched"
+    assert unwrap_data["customer_resolution"]["customer"]["id"] == suresh["id"]
+
+    # 3. Empty batch degrades safely to unknown
+    with patch(
+        "src.services.voice_service._generate_structured_sync",
+        return_value=VoiceExtraction(
+            action=VoiceAction.BATCH,
+            batch_items=[],
+        ),
+    ):
+        empty_batch = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert empty_batch.status_code == 200
+    assert empty_batch.json()["action"] == "unknown"

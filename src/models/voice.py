@@ -17,6 +17,7 @@ class VoiceAction(StrEnum):
     SEARCH_CUSTOMER = "search_customer"
     SEARCH_SUPPLIER = "search_supplier"
     SEARCH_PARTY = "search_party"
+    BATCH = "batch"
     UNKNOWN = "unknown"
 
 
@@ -125,12 +126,40 @@ class VoicePartyExtraction(BaseModel):
     )
 
 
+class VoiceBatchExtractionItem(BaseModel):
+    action: VoiceAction = Field(
+        default=VoiceAction.UNKNOWN,
+        description=(
+            "Transaction action for this item inside a multi-entry dictation. "
+            "All items in a batch MUST use the same party type: either 'customer_transaction' OR 'supplier_transaction'. "
+            "DEFAULT TO 'customer_transaction' unless the speaker explicitly mentions a supplier/vendor/wholesaler/mill."
+        ),
+    )
+    party_variants: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Spoken customer or supplier reference(s) for database matching. "
+            "Put primary exact spoken name/alias/phone first, followed by up to 4 likely "
+            "Indian phonetic spelling variants (e.g. ['Santosh', 'Santhosh'])."
+        ),
+    )
+    customer_transaction: VoiceCustomerTransactionData | None = Field(
+        default=None,
+        description="Populate ONLY when item action is 'customer_transaction', otherwise null.",
+    )
+    supplier_transaction: VoiceSupplierTransactionData | None = Field(
+        default=None,
+        description="Populate ONLY when item action is 'supplier_transaction', otherwise null.",
+    )
+
+
 class VoiceExtraction(BaseModel):
     action: VoiceAction = Field(
         default=VoiceAction.UNKNOWN,
         description=(
-            "'supplier_transaction' ONLY when recording an actual supplier/vendor credit or payment event (usually with a specific rupee amount); "
-            "'customer_transaction' ONLY when recording an actual customer credit or payment event (usually with a specific rupee amount); "
+            "'batch' ONLY when the shopkeeper dictates 2 or more distinct transactions or party creations in one recording; "
+            "'supplier_transaction' ONLY when recording a single supplier/vendor credit or payment event (usually with a specific rupee amount); "
+            "'customer_transaction' ONLY when recording a single customer credit or payment event (usually with a specific rupee amount); "
             "'create_customer' when clearly asked to add/create a new customer; "
             "'create_supplier' when clearly asked to add/create a new supplier/wholesaler/vendor; "
             "'create_party' when asked to add/create a new person/shop/party without specifying customer or supplier; "
@@ -144,11 +173,11 @@ class VoiceExtraction(BaseModel):
     party_variants: list[str] = Field(
         default_factory=list,
         description=(
-            "Spoken customer or supplier reference(s) for database matching when recording a transaction or searching. "
+            "Spoken customer or supplier reference(s) for database matching when recording a single transaction or searching. "
             "Put the primary exact spoken name, alias, or phone number first, followed by up to 4 likely "
             "Indian phonetic spelling variants, spoken aliases, phone number forms, or business suffix "
             "abbreviations/expansions (e.g. ['Subbaiah Limited', 'Subbayya Ltd', 'Subbaiah Ltd']). "
-            "Empty list for party creation or when action is 'unknown'."
+            "Empty list for party creation, 'batch', or 'unknown'."
         ),
     )
     customer_transaction: VoiceCustomerTransactionData | None = Field(
@@ -164,6 +193,13 @@ class VoiceExtraction(BaseModel):
         description=(
             "Populate ONLY when action is 'create_customer', 'create_supplier', or 'create_party', "
             "otherwise null."
+        ),
+    )
+    batch_items: list[VoiceBatchExtractionItem] = Field(
+        default_factory=list,
+        description=(
+            "Populate ONLY when action is 'batch' (2 or more customer_transaction items OR 2 or more supplier_transaction items, up to 10 items). "
+            "Empty list for all single-command actions."
         ),
     )
     error_message: str | None = Field(
@@ -186,6 +222,15 @@ class VoiceCandidateSelection(BaseModel):
     )
 
 
+class VoiceBatchItem(BaseModel):
+    action: VoiceAction
+    party_query: str | None = None
+    customer_transaction: VoiceCustomerTransactionData | None = None
+    supplier_transaction: VoiceSupplierTransactionData | None = None
+    customer_resolution: CustomerResolutionResult | None = None
+    supplier_resolution: SupplierResolutionResult | None = None
+
+
 class VoiceResponse(BaseModel):
     action: VoiceAction = VoiceAction.UNKNOWN
     party_query: str | None = None
@@ -194,4 +239,5 @@ class VoiceResponse(BaseModel):
     customer_resolution: CustomerResolutionResult | None = None
     supplier_resolution: SupplierResolutionResult | None = None
     party_details: VoicePartyDetails | None = None
+    batch_items: list[VoiceBatchItem] = Field(default_factory=list)
     error_message: str | None = None
