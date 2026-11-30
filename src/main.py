@@ -8,12 +8,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.api.error_handlers import register_error_handlers
 from src.api.router import api_router
 from src.core.config import settings
+from src.infrastructure.database import log_database_status
 from src.infrastructure.providers.gemini import close_gemini_client, init_gemini_client
 from src.infrastructure.providers.s3 import close_s3_client, init_s3_client
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+    log_database_status()
     await init_s3_client()
     await init_gemini_client()
     try:
