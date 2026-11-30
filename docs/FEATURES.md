@@ -45,12 +45,14 @@ Implementation order: **Voice-First Vertical Slice**, built **one feature at a t
   - Explicit question-vs-transaction disambiguation rules route search, open, and account/balance enquiries (e.g., *"How much do I pay `<supplier>`?"*, *"Laxmi rice mill ki nenu entha pay cheyyali"*, *"What is Ramesh balance?"*) to `search_party` unless `customer` or `supplier` is explicitly named, avoiding false incomplete-transaction errors.
   - Returns a single `matched` party when uniquely resolved across both tables, or `ambiguous` candidate lists (`<= 5`) when multiple customers/suppliers match.
 
-- [ ] **8. Immutable Ledger Corrections & Audit History**
+- [x] **8. UPI Payment Requests & AI Reminder Drafting**
+  - Extended `User` preferences with `shop_name` and `upi_id` (`GET` / `PATCH /v1/me/preferences`) for payment request branding.
+  - Added `POST /v1/reminders/draft` (`ReminderDraftRequest` -> `VoiceReminderPayload`) and `reminder_service` (`draft_reminders_for_ids`, `list_overdue_customers`, `build_reminder_payload`, `draft_reminder_messages`) supporting `polite` and `firm` tones, `open` / `specified` / `full` amount modes, and multilingual Gemini reminder drafting using `preferred_language` (or an explicit `language` override).
+  - Added `VoiceAction.PAYMENT_REQUEST` and `VoiceReminderFilter` (`min_amount`, `top_n`, `amount_mode`, `requested_amount`, `tone`) in `src/models/voice.py` and `src/services/voice_service.py` to build single-customer or filtered overdue customer reminder payloads directly from voice commands.
+
+- [ ] **9. Immutable Ledger Corrections & Audit History**
   - Allow inspecting saved transactions and their original voice recordings (presigned S3 URLs).
   - Record corrections as linked reversal/adjustment entries (referencing `original_transaction_id` + `reason`) so the original transaction and audio remain immutable.
-
-- [ ] **9. Demo Mode & Sample Data**
-  - Seed/provide sample customers, suppliers, and transactions for testing, strictly isolated from real user records (`is_demo` flag or dedicated demo scope).
 
 - [ ] **10. Wispr Flow Speech Recognition Upgrade**
   - Verify current Wispr Flow API documentation and capabilities.
