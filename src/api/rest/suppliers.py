@@ -34,7 +34,25 @@ async def create_supplier(
 async def list_suppliers(
     current_user_id: Annotated[str, Depends(get_current_user_id)],
     db: Annotated[AsyncSession, Depends(get_db_session)],
-    q: Annotated[str | None, Query(max_length=120)] = None,
+    include_archived: bool = False,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[SupplierRead]:
+    suppliers = await supplier_service.list_suppliers(
+        db,
+        current_user_id,
+        include_archived=include_archived,
+        limit=limit,
+        offset=offset,
+    )
+    return [SupplierRead.model_validate(s) for s in suppliers]
+
+
+@router.get("/search")
+async def search_suppliers(
+    query: Annotated[str, Query(min_length=1, max_length=120)],
+    current_user_id: Annotated[str, Depends(get_current_user_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
     include_archived: bool = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -42,7 +60,7 @@ async def list_suppliers(
     suppliers = await supplier_service.search_suppliers(
         db,
         current_user_id,
-        query=q,
+        query=query,
         include_archived=include_archived,
         limit=limit,
         offset=offset,

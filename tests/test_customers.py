@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID
 
 from httpx import AsyncClient
@@ -209,11 +210,11 @@ async def test_deterministic_entity_resolution_and_alias_learning(
     assert by_phonetic["customer"]["id"] == c3["id"]
     assert by_phonetic["matched_by"] == "fuzzy"
 
-    # 7. Manual list search fallback ("?q=Santosh" -> "Santhosh Datturi")
+    # 7. Manual list search fallback ("/v1/customers/search?query=Santosh" -> "Santhosh Datturi")
     search_resp = await client.get(
-        "/v1/customers",
+        "/v1/customers/search",
         headers=auth_headers,
-        params={"q": "Santosh"},
+        params={"query": "Santosh"},
     )
     assert search_resp.status_code == 200
     assert [c["id"] for c in search_resp.json()] == [c3["id"]]
@@ -234,3 +235,99 @@ async def test_deterministic_entity_resolution_and_alias_learning(
     ).json()
     assert capped["status"] == "ambiguous"
     assert len(capped["candidates"]) == 5
+
+
+async def test_customers_list_sorted_by_last_txn_at_while_search_stays_alphabetical(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+) -> None:
+    alpha = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Alpha Customer"},
+        )
+    ).json()
+    await asyncio.sleep(0.02)
+    beta = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Beta Customer"},
+        )
+    ).json()
+    await asyncio.sleep(0.02)
+    gamma = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Gamma Customer"},
+        )
+    ).json()
+
+    assert alpha["last_txn_at"] == alpha["created_at"]
+    assert alpha["last_txn_at"] == alpha["updated_at"]
+
+    # No transactions yet: newest created_at/last_txn_at comes first
+    initial_ids = [
+        c["id"]
+        for c in (await client.get("/v1/customers", headers=auth_headers)).json()
+    ]
+    assert initial_ids == [gamma["id"], beta["id"], alpha["id"]]
+
+    # Profile PATCH must not change last_txn_at or promote alpha above newer parties
+    await asyncio.sleep(0.02)
+    patched = (
+        await client.patch(
+            f"/v1/customers/{alpha['id']}",
+            headers=auth_headers,
+            json={"phone": "9999900000"},
+        )
+    ).json()
+    assert patched["last_txn_at"] == alpha["last_txn_at"]
+    after_patch_ids = [
+        c["id"]
+        for c in (await client.get("/v1/customers", headers=auth_headers)).json()
+    ]
+    assert after_patch_ids == [gamma["id"], beta["id"], alpha["id"]]
+
+    # Recording a transaction sets last_txn_at and moves alpha to the top
+    await asyncio.sleep(0.02)
+    tx_resp = await client.post(
+        "/v1/transactions/customer",
+        headers=auth_headers,
+        json={
+            "customer_id": alpha["id"],
+            "type": "credit_given",
+            "amount": "150.00",
+            "idempotency_key": "sort-cust-1",
+        },
+    )
+    assert tx_resp.status_code == 201
+
+    after_tx = (await client.get("/v1/customers", headers=auth_headers)).json()
+    assert [c["id"] for c in after_tx] == [alpha["id"], gamma["id"], beta["id"]]
+    assert after_tx[0]["last_txn_at"] >= alpha["last_txn_at"]
+
+    # Search (/v1/customers/search?query=...) stays alphabetical rather than sorting by last_txn_at
+    searched = (
+        await client.get(
+            "/v1/customers/search",
+            headers=auth_headers,
+            params={"query": "Customer"},
+        )
+    ).json()
+    assert [c["id"] for c in searched] == [alpha["id"], beta["id"], gamma["id"]]
+
+    searched_beta_gamma = (
+        await client.get(
+            "/v1/customers/search",
+            headers=auth_headers,
+            params={"query": "a"},
+        )
+    ).json()
+    assert [c["name"] for c in searched_beta_gamma] == [
+        "Alpha Customer",
+        "Beta Customer",
+        "Gamma Customer",
+    ]

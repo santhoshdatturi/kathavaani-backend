@@ -45,6 +45,12 @@ async def _activate_optional_audio(
         )
 
 
+def _update_party_activity(party: Customer | Supplier, now: datetime) -> None:
+    party.updated_at = now
+    if now > party.last_txn_at:
+        party.last_txn_at = now
+
+
 def _clean_note(note: str | None) -> str | None:
     if note is None:
         return None
@@ -82,7 +88,7 @@ async def create_customer_transaction(
     new_balance = customer.outstanding_balance + delta
     now = datetime.now(UTC)
     customer.outstanding_balance = new_balance
-    customer.updated_at = now
+    _update_party_activity(customer, now)
 
     transaction = CustomerTransaction(
         user_id=user_id,
@@ -131,7 +137,7 @@ async def create_supplier_transaction(
     new_balance = supplier.outstanding_balance + delta
     now = datetime.now(UTC)
     supplier.outstanding_balance = new_balance
-    supplier.updated_at = now
+    _update_party_activity(supplier, now)
 
     transaction = SupplierTransaction(
         user_id=user_id,

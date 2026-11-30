@@ -1,3 +1,5 @@
+import asyncio
+
 from httpx import AsyncClient
 
 
@@ -111,3 +113,81 @@ async def test_supplier_crud_resolution_and_transactions_isolated_from_customers
         await client.delete(f"/v1/suppliers/{supplier_id}", headers=auth_headers)
     ).status_code == 204
     assert (await client.get("/v1/suppliers", headers=auth_headers)).json() == []
+
+
+async def test_suppliers_list_sorted_by_last_txn_at_while_search_stays_alphabetical(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+) -> None:
+    s1 = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Alpha Mill"},
+        )
+    ).json()
+    await asyncio.sleep(0.02)
+    s2 = (
+        await client.post(
+            "/v1/suppliers",
+            headers=auth_headers,
+            json={"name": "Zebra Wholesale"},
+        )
+    ).json()
+
+    assert s1["last_txn_at"] == s1["created_at"]
+    assert s1["last_txn_at"] == s1["updated_at"]
+
+    assert [
+        s["id"]
+        for s in (await client.get("/v1/suppliers", headers=auth_headers)).json()
+    ] == [s2["id"], s1["id"]]
+
+    # Transaction promotes Alpha Mill above Zebra Wholesale
+    await asyncio.sleep(0.02)
+    tx_resp = await client.post(
+        "/v1/transactions/supplier",
+        headers=auth_headers,
+        json={
+            "supplier_id": s1["id"],
+            "type": "credit_received",
+            "amount": "500.00",
+            "idempotency_key": "sort-sup-1",
+        },
+    )
+    assert tx_resp.status_code == 201
+
+    listed = (await client.get("/v1/suppliers", headers=auth_headers)).json()
+    assert [s["id"] for s in listed] == [s1["id"], s2["id"]]
+
+    # Searching "l" matches both "Alpha Mill" and "Zebra Wholesale" -> sorted A-Z
+    searched = (
+        await client.get(
+            "/v1/suppliers/search", headers=auth_headers, params={"query": "l"}
+        )
+    ).json()
+    assert [s["id"] for s in searched] == [s1["id"], s2["id"]]
+
+    # Now transact on s2 so s2 is newest on list, then re-verify search stays A-Z
+    await asyncio.sleep(0.02)
+    await client.post(
+        "/v1/transactions/supplier",
+        headers=auth_headers,
+        json={
+            "supplier_id": s2["id"],
+            "type": "payment_made",
+            "amount": "100.00",
+            "idempotency_key": "sort-sup-2",
+        },
+    )
+    assert [
+        s["id"]
+        for s in (await client.get("/v1/suppliers", headers=auth_headers)).json()
+    ] == [s2["id"], s1["id"]]
+
+    searched_again = (
+        await client.get(
+            "/v1/suppliers/search", headers=auth_headers, params={"query": "l"}
+        )
+    ).json()
+    assert [s["id"] for s in searched_again] == [s1["id"], s2["id"]]

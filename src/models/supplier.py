@@ -26,6 +26,9 @@ class Supplier(SupplierBase, table=True):
         sa_column=Column(Numeric(12, 2), nullable=False, server_default="0.00"),
     )
     is_archived: bool = Field(default=False, index=True, nullable=False)
+    last_txn_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), index=True, nullable=False
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
@@ -46,6 +49,7 @@ class SupplierRead(SupplierBase):
     id: UUID
     outstanding_balance: Decimal
     is_archived: bool
+    last_txn_at: datetime
     created_at: datetime
     updated_at: datetime
 

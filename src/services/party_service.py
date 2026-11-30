@@ -149,6 +149,7 @@ async def create_party[TParty: Customer | Supplier](
         phone=_clean_optional_str(payload.phone),
         aliases=_dedupe_aliases(payload.aliases),
         photo_file_id=payload.photo_file_id,
+        last_txn_at=now,
         created_at=now,
         updated_at=now,
     )
@@ -209,6 +210,28 @@ async def learn_party_alias[TParty: Customer | Supplier](
         await db.flush()
         await db.refresh(party)
     return party
+
+
+async def list_parties[TParty: Customer | Supplier](
+    db: AsyncSession,
+    model: type[TParty],
+    user_id: str,
+    *,
+    include_archived: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[TParty]:
+    stmt = select(model).where(col(model.user_id) == user_id)
+    if not include_archived:
+        stmt = stmt.where(col(model.is_archived).is_(False))
+
+    stmt = (
+        stmt.order_by(col(model.last_txn_at).desc(), col(model.name).asc())
+        .offset(offset)
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
 
 
 async def search_parties[TParty: Customer | Supplier](

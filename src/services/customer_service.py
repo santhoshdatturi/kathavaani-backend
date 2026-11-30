@@ -70,6 +70,24 @@ async def learn_customer_alias(
     )
 
 
+async def list_customers(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    include_archived: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[Customer]:
+    return await party_service.list_parties(
+        db,
+        Customer,
+        user_id,
+        include_archived=include_archived,
+        limit=limit,
+        offset=offset,
+    )
+
+
 async def search_customers(
     db: AsyncSession,
     user_id: str,

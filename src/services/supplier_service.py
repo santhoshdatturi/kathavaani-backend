@@ -70,6 +70,24 @@ async def learn_supplier_alias(
     )
 
 
+async def list_suppliers(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    include_archived: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[Supplier]:
+    return await party_service.list_parties(
+        db,
+        Supplier,
+        user_id,
+        include_archived=include_archived,
+        limit=limit,
+        offset=offset,
+    )
+
+
 async def search_suppliers(
     db: AsyncSession,
     user_id: str,
