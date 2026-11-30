@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     # Google Gemini AI
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = 25.0
 
     @field_validator("DEBUG", mode="before")
     @classmethod

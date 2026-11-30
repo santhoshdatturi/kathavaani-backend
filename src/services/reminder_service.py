@@ -1,18 +1,16 @@
-import asyncio
 import json
 import logging
 from collections.abc import Sequence
 from decimal import Decimal
 from uuid import UUID
 
-from google import genai
-from google.genai import types as genai_types
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from src.core.config import settings
 from src.core.constants import SupportedLanguage
+from src.infrastructure.providers import gemini as gemini_provider
 from src.models.customer import Customer, CustomerRead
 from src.models.voice import (
     ReminderAmountMode,
@@ -184,21 +182,13 @@ def _build_fallback_message(
     )
 
 
-def _generate_drafts_sync(*, api_key: str, prompt: str) -> _ReminderDraftBatch:
-    with genai.Client(api_key=api_key) as client:
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=[prompt],
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_ReminderDraftBatch,
-                temperature=0.3,
-            ),
-        )
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        return _ReminderDraftBatch()
-    return _ReminderDraftBatch.model_validate_json(raw_text)
+async def _generate_drafts(*, api_key: str, prompt: str) -> _ReminderDraftBatch:
+    return await gemini_provider.generate_structured(
+        api_key=api_key,
+        contents=[prompt],
+        response_schema=_ReminderDraftBatch,
+        temperature=0.3,
+    )
 
 
 async def draft_reminder_messages(
@@ -259,8 +249,7 @@ async def draft_reminder_messages(
         "- Never invent extra dates, fees, or details not given."
     )
     try:
-        drafted = await asyncio.to_thread(
-            _generate_drafts_sync,
+        drafted = await _generate_drafts(
             api_key=settings.GEMINI_API_KEY,
             prompt=prompt,
         )

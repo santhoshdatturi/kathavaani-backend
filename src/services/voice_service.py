@@ -4,13 +4,13 @@ import logging
 from collections.abc import Sequence
 from decimal import Decimal
 
-from google import genai
 from google.genai import types as genai_types
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
 from src.core.errors import DependencyUnavailable, ErrorCode, ExternalServiceFailed
+from src.infrastructure.providers import gemini as gemini_provider
 from src.models.customer import Customer, CustomerRead, CustomerResolutionResult
 from src.models.ledger_party import EntityResolutionStatus, PartyKind
 from src.models.supplier import Supplier, SupplierRead, SupplierResolutionResult
@@ -59,7 +59,7 @@ def _ensure_gemini_configured() -> str:
     return settings.GEMINI_API_KEY
 
 
-def _generate_structured_sync[TModel: BaseModel](
+async def _generate_structured[TModel: BaseModel](
     *,
     api_key: str,
     audio_bytes: bytes,
@@ -67,27 +67,18 @@ def _generate_structured_sync[TModel: BaseModel](
     prompt: str,
     response_schema: type[TModel],
 ) -> TModel:
-    with genai.Client(api_key=api_key) as client:
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=[
-                genai_types.Part.from_bytes(
-                    data=audio_bytes,
-                    mime_type=mime_type or "audio/webm",
-                ),
-                prompt,
-            ],
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=response_schema,
-                temperature=0.0,
+    return await gemini_provider.generate_structured(
+        api_key=api_key,
+        contents=[
+            genai_types.Part.from_bytes(
+                data=audio_bytes,
+                mime_type=mime_type or "audio/webm",
             ),
-        )
-
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        return response_schema()
-    return response_schema.model_validate_json(raw_text)
+            prompt,
+        ],
+        response_schema=response_schema,
+        temperature=0.0,
+    )
 
 
 async def generate_structured_from_audio[TModel: BaseModel](
@@ -100,8 +91,7 @@ async def generate_structured_from_audio[TModel: BaseModel](
     """Generic Gemini multimodal helper returning a validated structured output."""
     api_key = _ensure_gemini_configured()
     try:
-        return await asyncio.to_thread(
-            _generate_structured_sync,
+        return await _generate_structured(
             api_key=api_key,
             audio_bytes=audio_bytes,
             mime_type=mime_type,
@@ -426,26 +416,17 @@ def _clean_variants(variants: Sequence[str]) -> list[str]:
     return cleaned
 
 
-def _select_party_candidates_sync(
+async def _select_party_candidates(
     *,
     api_key: str,
     prompt: str,
 ) -> VoiceCandidateSelection:
-    with genai.Client(api_key=api_key) as client:
-        response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
-            contents=[prompt],
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=VoiceCandidateSelection,
-                temperature=0.0,
-            ),
-        )
-
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        return VoiceCandidateSelection()
-    return VoiceCandidateSelection.model_validate_json(raw_text)
+    return await gemini_provider.generate_structured(
+        api_key=api_key,
+        contents=[prompt],
+        response_schema=VoiceCandidateSelection,
+        temperature=0.0,
+    )
 
 
 async def _select_party_candidates_ai(
@@ -473,8 +454,7 @@ async def _select_party_candidates_ai(
         "- Only return `id` values present in the candidates JSON."
     )
     try:
-        selection = await asyncio.to_thread(
-            _select_party_candidates_sync,
+        selection = await _select_party_candidates(
             api_key=settings.GEMINI_API_KEY,
             prompt=prompt,
         )

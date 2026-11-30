@@ -1,5 +1,6 @@
+import asyncio
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
@@ -98,7 +99,7 @@ async def test_customer_and_supplier_voice_extract_structured_output(
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
 
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceCustomerExtraction(
             action=VoiceAction.CUSTOMER_TRANSACTION,
             transaction=VoiceCustomerTransactionData(
@@ -122,7 +123,7 @@ async def test_customer_and_supplier_voice_extract_structured_output(
     }
 
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceSupplierExtraction(
             action=VoiceAction.SUPPLIER_TRANSACTION,
             transaction=VoiceSupplierTransactionData(
@@ -175,7 +176,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
 
     # 1. Exact customer alias resolves uniquely
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.CUSTOMER_TRANSACTION,
             party_variants=["Temple Ramesh"],
@@ -205,7 +206,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
 
     # 2. Ambiguous customer returns candidates
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.CUSTOMER_TRANSACTION,
             party_variants=["Ramesh"],
@@ -230,7 +231,7 @@ async def test_home_voice_resolves_customer_or_supplier_and_handles_ambiguity(
 
     # 3. Supplier voice command resolves supplier
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.SUPPLIER_TRANSACTION,
             party_variants=["rice supplier"],
@@ -288,7 +289,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 1. Pattern A variants hit >= 85% directly without invoking Stage 2 selector
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.SUPPLIER_TRANSACTION,
                 party_variants=["Subbaiah Limited", "Subbayya Ltd", "Subbaiah Ltd"],
@@ -299,7 +300,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
             ),
         ),
         patch(
-            "src.services.voice_service._select_party_candidates_sync",
+            "src.services.voice_service._select_party_candidates",
         ) as mock_selector,
     ):
         resp_variant = await client.post(
@@ -316,7 +317,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 2. Best score < 85% without matching variant sends candidates to Gemini: picks 1 -> matched
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.SUPPLIER_TRANSACTION,
                 party_variants=["Subbaiah Limited"],
@@ -327,7 +328,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
             ),
         ),
         patch(
-            "src.services.voice_service._select_party_candidates_sync",
+            "src.services.voice_service._select_party_candidates",
             return_value=VoiceCandidateSelection(selected_ids=["1"]),
         ) as mock_selector,
     ):
@@ -345,7 +346,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 3. < 85% where Gemini picks multiple IDs -> ambiguous with those candidates
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.SUPPLIER_TRANSACTION,
                 party_variants=["Subbaiah Limited"],
@@ -356,7 +357,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
             ),
         ),
         patch(
-            "src.services.voice_service._select_party_candidates_sync",
+            "src.services.voice_service._select_party_candidates",
             return_value=VoiceCandidateSelection(selected_ids=["1", "2"]),
         ),
     ):
@@ -374,7 +375,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 4. < 85% where Gemini picks none -> not_found
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.SUPPLIER_TRANSACTION,
                 party_variants=["Subbaiah Limited"],
@@ -385,7 +386,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
             ),
         ),
         patch(
-            "src.services.voice_service._select_party_candidates_sync",
+            "src.services.voice_service._select_party_candidates",
             return_value=VoiceCandidateSelection(selected_ids=[]),
         ),
     ):
@@ -400,7 +401,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 5. Multiple >= 85% hits bypass Gemini and return only the >= 85% candidates (even if < 5)
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.SUPPLIER_TRANSACTION,
                 party_variants=["Subbayya"],
@@ -411,7 +412,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
             ),
         ),
         patch(
-            "src.services.voice_service._select_party_candidates_sync",
+            "src.services.voice_service._select_party_candidates",
         ) as mock_selector,
     ):
         resp_strong_multi = await client.post(
@@ -428,7 +429,7 @@ async def test_voice_pattern_a_variants_and_ai_candidate_selection(
     # 6. Unknown / unintelligible voice defaults to unknown with clear error_message
     assert VoiceExtraction().action == VoiceAction.UNKNOWN
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.UNKNOWN,
             party_variants=["Something"],
@@ -461,7 +462,7 @@ async def test_voice_party_creation_and_form_fill(
 
     # 1. Home voice "create_supplier" extracts cleaned party_details with no DB resolution
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.CREATE_SUPPLIER,
             party_details=VoicePartyDetails(
@@ -490,7 +491,7 @@ async def test_voice_party_creation_and_form_fill(
 
     # 2. Form voice endpoint /v1/voice/party extracts details directly for open modal
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoicePartyExtraction(
             action=VoiceAction.CREATE_PARTY,
             party_details=VoicePartyDetails(
@@ -519,7 +520,7 @@ async def test_voice_party_creation_and_form_fill(
 
     # 3. Changing name alone leaves aliases_text untouched (null), and passes current state in prompt
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoicePartyExtraction(
             action=VoiceAction.CREATE_PARTY,
             party_details=VoicePartyDetails(
@@ -552,7 +553,7 @@ async def test_voice_party_creation_and_form_fill(
 
     # 4. When Gemini echoes unchanged existing values, endpoint returns unknown (no fake success)
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoicePartyExtraction(
             action=VoiceAction.CREATE_PARTY,
             party_details=VoicePartyDetails(
@@ -608,7 +609,7 @@ async def test_voice_search_across_customers_and_suppliers(
 
     # 1. search_party with a unique match across both tables returns matched on the matching entity only
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.SEARCH_PARTY,
             party_variants=["Subbayya Ltd"],
@@ -628,7 +629,7 @@ async def test_voice_search_across_customers_and_suppliers(
 
     # 2. search_party matching both a customer and a supplier returns ambiguous candidates in both
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.SEARCH_PARTY,
             party_variants=["Lakshmi"],
@@ -652,7 +653,7 @@ async def test_voice_search_across_customers_and_suppliers(
 
     # 3. search_customer scopes results strictly to customers
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.SEARCH_CUSTOMER,
             party_variants=["Lakshmi"],
@@ -708,7 +709,7 @@ async def test_voice_batch_extracts_and_resolves_multiple_entries(
 
     # 1. Customer batch resolves matched, ambiguous, and create_customer while enforcing single party kind (drops stray supplier item)
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.BATCH,
             batch_items=[
@@ -776,7 +777,7 @@ async def test_voice_batch_extracts_and_resolves_multiple_entries(
 
     # 1b. Supplier-only batch resolves only suppliers
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.BATCH,
             batch_items=[
@@ -814,7 +815,7 @@ async def test_voice_batch_extracts_and_resolves_multiple_entries(
 
     # 2. Single-item batch unwraps into normal single-command response
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.BATCH,
             batch_items=[
@@ -843,7 +844,7 @@ async def test_voice_batch_extracts_and_resolves_multiple_entries(
 
     # 3. Empty batch degrades safely to unknown
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.BATCH,
             batch_items=[],
@@ -921,7 +922,7 @@ async def test_voice_and_rest_payment_reminders(
     # 1. Named customer payment request drafts localized message with shop_name and upi_id
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.PAYMENT_REQUEST,
                 party_variants=["Ramesh Kumar"],
@@ -929,7 +930,7 @@ async def test_voice_and_rest_payment_reminders(
             ),
         ),
         patch(
-            "src.services.reminder_service._generate_drafts_sync",
+            "src.services.reminder_service._generate_drafts",
             side_effect=RuntimeError("skip live llm"),
         ),
     ):
@@ -956,7 +957,7 @@ async def test_voice_and_rest_payment_reminders(
     # 1b. Specified/promised amount puts exact requested_amount for QR
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.PAYMENT_REQUEST,
                 party_variants=["Ramesh Kumar"],
@@ -967,7 +968,7 @@ async def test_voice_and_rest_payment_reminders(
             ),
         ),
         patch(
-            "src.services.reminder_service._generate_drafts_sync",
+            "src.services.reminder_service._generate_drafts",
             side_effect=RuntimeError("skip live llm"),
         ),
     ):
@@ -985,7 +986,7 @@ async def test_voice_and_rest_payment_reminders(
     # 1c. Explicit full payment request via customer-scoped endpoint /v1/voice/customers/{id}
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceCustomerExtraction(
                 action=VoiceAction.PAYMENT_REQUEST,
                 reminder_filter=VoiceReminderFilter(
@@ -994,7 +995,7 @@ async def test_voice_and_rest_payment_reminders(
             ),
         ),
         patch(
-            "src.services.reminder_service._generate_drafts_sync",
+            "src.services.reminder_service._generate_drafts",
             side_effect=RuntimeError("skip live llm"),
         ),
     ):
@@ -1011,7 +1012,7 @@ async def test_voice_and_rest_payment_reminders(
 
     # 2. Named customer with zero balance resolves customer but emits no due entries
     with patch(
-        "src.services.voice_service._generate_structured_sync",
+        "src.services.voice_service._generate_structured",
         return_value=VoiceExtraction(
             action=VoiceAction.PAYMENT_REQUEST,
             party_variants=["Zero Due Customer"],
@@ -1030,7 +1031,7 @@ async def test_voice_and_rest_payment_reminders(
     # 3. Filtered payment request ("above 1000") fetches matching positive-due customers sorted highest first
     with (
         patch(
-            "src.services.voice_service._generate_structured_sync",
+            "src.services.voice_service._generate_structured",
             return_value=VoiceExtraction(
                 action=VoiceAction.PAYMENT_REQUEST,
                 party_variants=[],
@@ -1042,7 +1043,7 @@ async def test_voice_and_rest_payment_reminders(
             ),
         ),
         patch(
-            "src.services.reminder_service._generate_drafts_sync",
+            "src.services.reminder_service._generate_drafts",
             side_effect=RuntimeError("skip live llm"),
         ),
     ):
@@ -1058,7 +1059,7 @@ async def test_voice_and_rest_payment_reminders(
 
     # 4. REST POST /v1/reminders/draft supports tone & language override
     with patch(
-        "src.services.reminder_service._generate_drafts_sync",
+        "src.services.reminder_service._generate_drafts",
         side_effect=RuntimeError("skip live llm"),
     ):
         draft_resp = await client.post(
@@ -1075,3 +1076,39 @@ async def test_voice_and_rest_payment_reminders(
     assert len(draft_data["entries"]) == 1
     assert "800" in draft_data["entries"][0]["message"]
     assert "srisai@okicici" in draft_data["entries"][0]["message"]
+
+
+async def test_gemini_provider_timeout_and_lifecycle(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.infrastructure.providers import gemini as gemini_provider
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_TIMEOUT_SECONDS", 0.05)
+
+    async def _stalled_generate_content(**_kwargs: object) -> object:
+        await asyncio.sleep(5)
+        return MagicMock(text="{}")
+
+    fake_client = MagicMock()
+    fake_client.aio.models.generate_content = _stalled_generate_content
+    fake_client.aio.aclose = AsyncMock()
+    fake_client.close = MagicMock()
+
+    with patch.object(gemini_provider, "_build_client", return_value=fake_client):
+        await gemini_provider.init_gemini_client()
+        try:
+            resp = await client.post(
+                "/v1/voice",
+                headers=auth_headers,
+                files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+            )
+        finally:
+            await gemini_provider.close_gemini_client()
+
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "external_service_failed"
+    assert fake_client.aio.aclose.await_count == 1
+    assert fake_client.close.call_count == 1
