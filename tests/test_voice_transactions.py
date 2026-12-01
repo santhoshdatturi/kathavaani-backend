@@ -1112,3 +1112,89 @@ async def test_gemini_provider_timeout_and_lifecycle(
     assert resp.json()["error"]["code"] == "external_service_failed"
     assert fake_client.aio.aclose.await_count == 1
     assert fake_client.close.call_count == 1
+
+
+async def test_voice_resolves_multiple_candidates_sharing_name_token(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c1 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh Raj"},
+        )
+    ).json()
+    c2 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh Babu"},
+        )
+    ).json()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    with patch(
+        "src.services.voice_service._generate_structured",
+        return_value=VoiceExtraction(
+            action=VoiceAction.SEARCH_PARTY,
+            party_variants=["Venkatesh", "Venkat"],
+        ),
+    ):
+        resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["customer_resolution"]["status"] == "ambiguous"
+    candidate_ids = {c["id"] for c in data["customer_resolution"]["candidates"]}
+    assert candidate_ids == {c1["id"], c2["id"]}
+
+
+async def test_voice_alias_match_does_not_hide_other_token_matches(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c1 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh Raja", "aliases": ["Venkat", "Venkatesh"]},
+        )
+    ).json()
+    c2 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh raj", "aliases": ["Hero venkatesh"]},
+        )
+    ).json()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+
+    with patch(
+        "src.services.voice_service._generate_structured",
+        return_value=VoiceExtraction(
+            action=VoiceAction.CUSTOMER_TRANSACTION,
+            party_variants=["Venkatesh", "Venkates", "Venkat", "Venkatesa"],
+            customer_transaction=VoiceCustomerTransactionData(
+                type=CustomerTransactionType.CREDIT_GIVEN,
+                amount=Decimal("200"),
+            ),
+        ),
+    ):
+        resp = await client.post(
+            "/v1/voice",
+            headers=auth_headers,
+            files={"audio": ("note.webm", b"fake-audio", "audio/webm")},
+        )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["customer_resolution"]["status"] == "ambiguous"
+    candidate_ids = {c["id"] for c in data["customer_resolution"]["candidates"]}
+    assert candidate_ids == {c1["id"], c2["id"]}

@@ -308,8 +308,8 @@ class VoiceCandidateSelection(BaseModel):
         default_factory=list,
         description=(
             "Short ID strings (e.g. '1', '2') copied from the provided candidates list. "
-            "Pick 1 ID for a clear match; pick multiple IDs (up to 5, best first) if any candidates are plausible "
-            "for the user to confirm; return [] ONLY if none are plausibly related."
+            "Pick 1 ID for an unambiguous single match; pick multiple IDs (up to 5, best first) if multiple candidates "
+            "share the spoken name/prefix or are plausibly matching for the user to confirm; return [] ONLY if none are plausibly related."
         ),
     )
 

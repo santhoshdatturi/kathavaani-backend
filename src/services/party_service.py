@@ -293,33 +293,29 @@ def _match_exact_or_tokens[TParty: Customer | Supplier](
             if phone_matches:
                 return [
                     ScoredParty(party=c, score=100.0, matched_by="phone")
-                    for c in phone_matches[:5]
+                    for c in phone_matches
                 ]
 
-        exact_name_matches = [
-            c for c in candidates if _normalize_text(c.name) == normalized_query
-        ]
-        if exact_name_matches:
-            return [
-                ScoredParty(party=c, score=100.0, matched_by="exact_name")
-                for c in exact_name_matches[:5]
-            ]
+        hits: list[ScoredParty[TParty]] = []
+        seen_ids: set[UUID] = set()
 
-        exact_alias_matches = [
-            c
-            for c in candidates
-            if any(_normalize_text(alias) == normalized_query for alias in c.aliases)
-        ]
-        if exact_alias_matches:
-            return [
-                ScoredParty(party=c, score=100.0, matched_by="alias")
-                for c in exact_alias_matches[:5]
-            ]
+        for c in candidates:
+            if _normalize_text(c.name) == normalized_query:
+                hits.append(ScoredParty(party=c, score=100.0, matched_by="exact_name"))
+                seen_ids.add(c.id)
+
+        for c in candidates:
+            if c.id not in seen_ids and any(
+                _normalize_text(alias) == normalized_query for alias in c.aliases
+            ):
+                hits.append(ScoredParty(party=c, score=100.0, matched_by="alias"))
+                seen_ids.add(c.id)
 
         tokens = [tok for tok in normalized_query.split() if len(tok) >= 2]
         if tokens:
-            token_matches: list[TParty] = []
             for c in candidates:
+                if c.id in seen_ids:
+                    continue
                 searchable = " ".join(
                     [
                         _normalize_text(c.name),
@@ -327,14 +323,11 @@ def _match_exact_or_tokens[TParty: Customer | Supplier](
                     ]
                 )
                 if all(tok in searchable for tok in tokens):
-                    token_matches.append(c)
+                    hits.append(ScoredParty(party=c, score=100.0, matched_by="tokens"))
+                    seen_ids.add(c.id)
 
-            if len(token_matches) == 1:
-                return [
-                    ScoredParty(
-                        party=token_matches[0], score=100.0, matched_by="tokens"
-                    )
-                ]
+        if hits:
+            return hits
 
     return []
 
@@ -422,13 +415,16 @@ async def resolve_party[TParty: Customer | Supplier](
         model,
         user_id,
         [query],
-        min_score=78.0,
+        min_score=85.0,
         limit=5,
     )
     if not scored:
         return EntityResolutionStatus.NOT_FOUND, None, [], None
 
     strong = [item for item in scored if item.score >= 85.0]
+    if not strong:
+        return EntityResolutionStatus.NOT_FOUND, None, [], None
+
     if len(strong) == 1:
         return (
             EntityResolutionStatus.MATCHED,
@@ -436,24 +432,9 @@ async def resolve_party[TParty: Customer | Supplier](
             [],
             strong[0].matched_by,
         )
-    if len(strong) > 1:
-        return (
-            EntityResolutionStatus.AMBIGUOUS,
-            None,
-            [item.party for item in strong[:5]],
-            strong[0].matched_by,
-        )
-
-    if len(scored) == 1:
-        return (
-            EntityResolutionStatus.MATCHED,
-            scored[0].party,
-            [],
-            scored[0].matched_by,
-        )
     return (
         EntityResolutionStatus.AMBIGUOUS,
         None,
-        [item.party for item in scored[:5]],
-        scored[0].matched_by,
+        [item.party for item in strong[:5]],
+        strong[0].matched_by,
     )

@@ -331,3 +331,36 @@ async def test_customers_list_sorted_by_last_txn_at_while_search_stays_alphabeti
         "Beta Customer",
         "Gamma Customer",
     ]
+
+
+async def test_resolve_multiple_customers_sharing_name_token(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+) -> None:
+    c1 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh Raj"},
+        )
+    ).json()
+    c2 = (
+        await client.post(
+            "/v1/customers",
+            headers=auth_headers,
+            json={"name": "Venkatesh Babu"},
+        )
+    ).json()
+
+    resp = (
+        await client.post(
+            "/v1/customers/resolve",
+            headers=auth_headers,
+            json={"query": "Venkatesh"},
+        )
+    ).json()
+
+    assert resp["status"] == "ambiguous"
+    assert resp["customer"] is None
+    candidate_ids = {c["id"] for c in resp["candidates"]}
+    assert candidate_ids == {c1["id"], c2["id"]}
