@@ -88,19 +88,41 @@ async def activate_owned_file(
     user_id: str,
 ) -> StoredFile:
     """Validates user ownership of a StoredFile and marks it active."""
+    files = await activate_owned_files(db, file_ids=[file_id], user_id=user_id)
+    return files[0]
+
+
+async def activate_owned_files(
+    db: AsyncSession,
+    *,
+    file_ids: list[UUID],
+    user_id: str,
+) -> list[StoredFile]:
+    """Validates user ownership of StoredFiles in bulk and marks them active."""
+    unique_ids = list(dict.fromkeys(file_ids))
+    if not unique_ids:
+        return []
+
     result = await db.execute(
         select(StoredFile).where(
-            col(StoredFile.id) == file_id,
+            col(StoredFile.id).in_(unique_ids),
             col(StoredFile.uploaded_by_id) == user_id,
         )
     )
-    stored_file = result.scalar_one_or_none()
-    if stored_file is None:
-        raise FileNotFoundAppError(str(file_id))
-    if not stored_file.is_active:
-        stored_file.is_active = True
+    by_id = {sf.id: sf for sf in result.scalars().all()}
+    for fid in unique_ids:
+        if fid not in by_id:
+            raise FileNotFoundAppError(str(fid))
+
+    activated = False
+    for sf in by_id.values():
+        if not sf.is_active:
+            sf.is_active = True
+            activated = True
+    if activated:
         await db.flush()
-    return stored_file
+
+    return [by_id[fid] for fid in unique_ids]
 
 
 async def generate_download_url(

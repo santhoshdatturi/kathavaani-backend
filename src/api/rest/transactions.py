@@ -9,9 +9,11 @@ from src.infrastructure.database import get_db_session
 from src.models.ledger_party import PartyKind
 from src.models.transaction import (
     CustomerTransaction,
+    CustomerTransactionBatchCreate,
     CustomerTransactionCreate,
     CustomerTransactionRead,
     SupplierTransaction,
+    SupplierTransactionBatchCreate,
     SupplierTransactionCreate,
     SupplierTransactionRead,
     TransactionHistoryItem,
@@ -35,6 +37,25 @@ async def create_customer_transaction(
     if not created_new:
         response.status_code = status.HTTP_200_OK
     return CustomerTransactionRead.model_validate(transaction)
+
+
+@router.post("/customer/batch", status_code=status.HTTP_201_CREATED)
+async def create_customer_transactions_batch(
+    payload: CustomerTransactionBatchCreate,
+    response: Response,
+    current_user_id: Annotated[str, Depends(get_current_user_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[CustomerTransactionRead]:
+    await auth_service.ensure_user_exists(db, current_user_id, fetch_remote=False)
+    (
+        transactions,
+        created_count,
+    ) = await transaction_service.create_customer_transactions_batch(
+        db, current_user_id, payload.items
+    )
+    if created_count == 0:
+        response.status_code = status.HTTP_200_OK
+    return [CustomerTransactionRead.model_validate(t) for t in transactions]
 
 
 @router.get("/customer")
@@ -71,6 +92,25 @@ async def create_supplier_transaction(
     if not created_new:
         response.status_code = status.HTTP_200_OK
     return SupplierTransactionRead.model_validate(transaction)
+
+
+@router.post("/supplier/batch", status_code=status.HTTP_201_CREATED)
+async def create_supplier_transactions_batch(
+    payload: SupplierTransactionBatchCreate,
+    response: Response,
+    current_user_id: Annotated[str, Depends(get_current_user_id)],
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[SupplierTransactionRead]:
+    await auth_service.ensure_user_exists(db, current_user_id, fetch_remote=False)
+    (
+        transactions,
+        created_count,
+    ) = await transaction_service.create_supplier_transactions_batch(
+        db, current_user_id, payload.items
+    )
+    if created_count == 0:
+        response.status_code = status.HTTP_200_OK
+    return [SupplierTransactionRead.model_validate(t) for t in transactions]
 
 
 @router.get("/supplier")

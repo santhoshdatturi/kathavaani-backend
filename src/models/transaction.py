@@ -64,6 +64,10 @@ class CustomerTransactionCreate(CustomerTransactionBase):
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
+class CustomerTransactionBatchCreate(BaseModel):
+    items: list[CustomerTransactionCreate] = Field(min_length=1, max_length=100)
+
+
 class CustomerTransactionRead(CustomerTransactionBase):
     id: UUID
     idempotency_key: str
@@ -99,6 +103,10 @@ class SupplierTransaction(SupplierTransactionBase, table=True):
 
 class SupplierTransactionCreate(SupplierTransactionBase):
     idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class SupplierTransactionBatchCreate(BaseModel):
+    items: list[SupplierTransactionCreate] = Field(min_length=1, max_length=100)
 
 
 class SupplierTransactionRead(SupplierTransactionBase):
