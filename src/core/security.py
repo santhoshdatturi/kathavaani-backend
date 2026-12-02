@@ -27,9 +27,10 @@ def get_clerk_client() -> Clerk | None:
 async def verify_clerk_token(token: str) -> dict[str, Any]:
     """
     Verifies a Clerk session JWT using clerk-backend-api and returns claims.
-    Supports mock tokens for automated tests with prefix 'mock-token-'.
+    Supports mock tokens for automated tests with prefix 'mock-token-' when
+    ENV is 'development' or 'test'.
     """
-    if token.startswith("mock-token-"):
+    if token.startswith("mock-token-") and settings.ENV in ("development", "test"):
         uid = token.removeprefix("mock-token-").split("|", 1)[0]
         return {
             "sub": uid,
